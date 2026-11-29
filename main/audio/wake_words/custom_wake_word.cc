@@ -171,6 +171,12 @@ void CustomWakeWord::Stop() {
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
+    // 必须同时清掉 MultiNet 的内部滑动窗口状态：只清 input_buffer_ 的话，
+    // 模型仍带着关闭前的 phoneme 匹配累积量，下次 Start() 后会把普通语音
+    // 续接成一次"唤醒词"命中（表现为正常说话被误识别）。
+    if (multinet_model_data_ != nullptr) {
+        multinet_->clean(multinet_model_data_);
+    }
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
@@ -213,15 +219,21 @@ void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
 
         if (mn_state == ESP_MN_STATE_DETECTED) {
             esp_mn_results_t *mn_result = multinet_->get_results(multinet_model_data_);
-            for (int i = 0; i < mn_result->num && running_; i++) {
+            // 注意: 循环条件不能带 running_ —— 命中 wake 后 running_ 会被置 false，
+            // 那样剩余结果会被静默跳过且不再打印，日志上就少了几条记录。
+            for (int i = 0; i < mn_result->num; i++) {
                 ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
                         mn_result->command_id[i], mn_result->string, mn_result->prob[i]);
+                if (!running_) {
+                    // 已经在本轮命中过唤醒词，后续结果只记录不再触发
+                    continue;
+                }
                 auto& command = commands_[mn_result->command_id[i] - 1];
                 if (command.action == "wake") {
                     last_detected_wake_word_ = command.text;
                     running_ = false;
                     input_buffer_.clear();
-                    
+
                     if (wake_word_detected_callback_) {
                         wake_word_detected_callback_(last_detected_wake_word_);
                     }

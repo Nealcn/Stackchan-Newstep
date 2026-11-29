@@ -82,9 +82,7 @@ bool Protocol::IsTimeout() const {
     const int kTimeoutSeconds = 120;
     auto now = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::seconds>(now - last_incoming_time_);
-    bool timeout = duration.count() > kTimeoutSeconds;
-    if (timeout) {
-        ESP_LOGE(TAG, "Channel timeout %ld seconds", (long)duration.count());
-    }
-    return timeout;
+    // 纯查询函数，不打日志：IsAudioChannelOpened() 会被应用层高频轮询，
+    // 在这里打日志会导致每秒刷一条 ERROR。
+    return duration.count() > kTimeoutSeconds;
 }

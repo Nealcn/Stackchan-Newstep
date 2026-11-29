@@ -199,6 +199,15 @@ bool WebsocketProtocol::ConnectInternal() {
         }
     });
 
+    // 收到 pong 说明链路仍然活跃。常在线模式下服务端空闲时不会主动发消息，
+    // 只靠服务端消息刷新 last_incoming_time_ 会让空闲 120s 后误判超时，
+    // 导致通道被反复重连。这里用 pong 作为存活信号刷新时间戳。
+    websocket_->OnPong([this](const char* data, size_t len) {
+        (void)data;
+        (void)len;
+        last_incoming_time_ = std::chrono::steady_clock::now();
+    });
+
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
     if (!websocket_->Connect(url.c_str())) {
         ESP_LOGE(TAG, "Failed to connect to websocket server, code=%d", websocket_->GetLastError());
