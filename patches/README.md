@@ -18,3 +18,23 @@
 
 **恢复方式**:把 esp-ml307-patch/ 下文件复制回
 `managed_components/78__esp-ml307/` 对应路径。
+
+## esp-ml307: HttpClient 析构竞态补丁（Interrupt WDT 重启）
+
+**问题**:`HttpClient` 中 `tcp_` 声明在 `mutex_`/`cv_` 之前，C++ 按声明逆序
+析构，导致 `mutex_`/`cv_` 先销毁、`tcp_` 最后销毁。`EspTcp::ReceiveTask`
+在检测到对端断开时会调用 `DoDisconnect(false)`，它先把 `connected_` 置
+false 再触发 `disconnect_callback_`；此时外层 `Disconnect()` 会因
+`connected_ == false` 提前返回，不等待接收任务。若 `HttpClient` 恰好在此
+窗口内析构，迟到的回调会对**已销毁的 `mutex_`** 加锁 → `pthread_mutex_lock`
+在 CPU1 自旋 → `Interrupt wdt timeout on CPU1` → 10 秒后重启（OTA 自愈任务
+每次检查后稳定复现，形成重启循环）。
+
+**修复**(2 个文件,见 esp-ml307-patch/):
+- `src/http_client.cc`: `~HttpClient()` 在销毁 `event_group_handle_` 前显式
+  `tcp_.reset()`，让断开回调在 `mutex_`/`cv_` 仍有效时执行
+- `src/esp/esp_tcp.cc`: `~EspTcp()` 无论 `connected_` 状态如何，都等待
+  接收任务退出（最多 2s），随后清空 `disconnect_callback_`/`stream_callback_`
+
+**恢复方式**:同上一节，把 esp-ml307-patch/ 下文件复制回
+`managed_components/78__esp-ml307/` 对应路径。

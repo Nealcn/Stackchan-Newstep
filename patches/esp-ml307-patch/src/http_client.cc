@@ -18,6 +18,10 @@ HttpClient::~HttpClient() {
     if (connected_) {
         Close();
     }
+    // 先销毁 TCP：确保接收任务退出、断开回调在本对象成员仍有效时执行。
+    // 否则成员按声明逆序析构，mutex_/cv_ 先于 tcp_ 销毁；ReceiveTask 迟到的
+    // OnTcpDisconnected 会去锁已销毁的 mutex_，在 CPU1 自旋并触发 Interrupt WDT。
+    tcp_.reset();
     vEventGroupDelete(event_group_handle_);
 }
 

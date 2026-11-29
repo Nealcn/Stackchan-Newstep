@@ -19,6 +19,19 @@ EspTcp::EspTcp() {
 EspTcp::~EspTcp() {
     Disconnect();
 
+    // 无论是否已断开，都等待接收任务真正退出：
+    // ReceiveTask 的 DoDisconnect(false) 会先把 connected_ 置 false 再回调，
+    // 外层 Disconnect() 因此可能提前返回；若不等待，接收任务会在 Tcp 析构后
+    // 继续回调已销毁的 owner，触发 use-after-free / Interrupt WDT。
+    if (event_group_ != nullptr && receive_task_handle_ != nullptr) {
+        xEventGroupWaitBits(event_group_, ESP_TCP_EVENT_RECEIVE_TASK_EXIT,
+                            pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
+    }
+
+    // 解除回调，防止任何迟到调用落到已析构的 owner 上
+    disconnect_callback_ = nullptr;
+    stream_callback_ = nullptr;
+
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
         event_group_ = nullptr;
