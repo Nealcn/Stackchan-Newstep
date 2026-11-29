@@ -137,8 +137,24 @@ main/
 │   ├── sd_card.*                  # TF 挂载/文件读写（GPIO35 方向守卫 + LVGL 暂停）
 │   └── sd_photo.*                 # 拍照存卡（image_to_jpeg 复用）
 └── boards/m5stack-core-s3/
-    └── m5stack_core_s3.cc         # 板级集成：MCP 工具/触摸/体感/舵机
+    ├── m5stack_core_s3.cc         # 板级集成：MCP 工具/触摸/体感/舵机
+    ├── shizhou_avatar.h           # 程序化 Avatar 渲染器（LVGL）
+    └── board_drivers.h            # Pmic/Aw9523/Ft6336/CustomBacklight 驱动类
 ```
+
+## 项目整理记录（2026-11-29）
+
+本次整理以“功能不变（缺陷修复除外）”为前提，完成：
+
+- 删除 49 个本板永不实例化的源文件（多路音频编解码器、LED 驱动、蜂窝/RNDIS 板类、OLED 显示等）
+- 移除 Emote/Twemoji/RGB/MIPI 显示实现与 `esp_emote_expression` 依赖
+- 板型配置由 147 个选项/146 个 CMake 分支收敛为唯一 `M5Stack Core S3`
+- 修复显示对象重复释放、字幕定时器悬空、`protocol_` 跨任务释放、`BehaviorCfg`/MCP 工具表数据竞争、开机 I²C 全地址扫描等问题
+- 拆分 `m5stack_core_s3.cc`（3122 → 2284 行）与 `lcd_display.cc`（1217 → 697 行）
+
+构建结果：`xiaozhi.bin` ≈ 4.13 MB，`ota_0` 分区（4 MB）余量约 61 KB。
+
+回退锚点：分支 `cleanup/dead-code-and-arch`，标签 `cleanup-baseline`（`git reset --hard cleanup-baseline` 可回到整理前状态）。
 
 ## 致谢
 
