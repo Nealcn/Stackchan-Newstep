@@ -1,0 +1,61 @@
+# Tasks
+
+## 1. 基线核验与已落地改动确认
+
+- [ ] 1.1 确认已删除的 49 个文件没有任何残留引用：执行 `grep -rn "no_audio_codec\|box_audio_codec\|es8311_audio_codec\|es8374_audio_codec\|es8388_audio_codec\|es8389_audio_codec\|dummy_audio_codec\|single_led\|circular_strip\|gpio_led\|oled_display\|ml307_board\|nt26_board\|dual_network_board\|rndis_board\|esp32_camera\|adc_battery_monitor\|afsk_demod\|button\|knob\|sy6970\|system_reset\|sleep_timer\|press_to_talk_mcp_tool\|lamp_controller" main/ --include="*.cc" --include="*.h" --include="*.cpp"` 无输出，且 `idf.py build` 通过
+- [ ] 1.2 确认 `.gitignore` 与依赖锁变更正确：`git status --short` 显示 `dependencies.lock` 为新增、`.memory/` 下文件为删除索引；`git check-ignore -v dependencies.lock` 无输出（即不再被忽略）
+- [ ] 1.3 记录基线证据：保存 `idf.py build` 输出的 `xiaozhi.bin` 尺寸，并执行 `nm --defined-only build/xiaozhi.elf > baseline-symbols.txt` 保存符号快照，供第 7 组对比
+
+## 2. 剩余不可达模块清理
+
+- [ ] 2.1 删除 `main/display/emote_display.{h,cc}`，并移除 `main/assets.cc` 中四处 `dynamic_cast<emote::EmoteDisplay*>` 恒空分支；验证 `grep -rn "EmoteDisplay\|emote_display" main/` 无残留、`idf.py build` 通过
+- [ ] 2.2 删除 `main/display/lvgl_display/emoji_collection.{h,cc}` 中的 `Twemoji32` 与 `Twemoji64` 类；验证 `nm --defined-only build/xiaozhi.elf | grep -c Twemoji` 为 0，且构建通过
+- [ ] 2.3 删除 `main/display/lcd_display.{h,cc}` 中的 `RgbLcdDisplay` 与 `MipiLcdDisplay` 类（仅保留 `SpiLcdDisplay`）；验证构建通过、`nm` 中 `RgbLcdDisplay`/`MipiLcdDisplay` 符号为 0
+- [ ] 2.4 用 `CONFIG_USE_AUDIO_DEBUGGER` 包裹 `main/audio/audio_service.cc` 中 `AudioDebugger` 的创建与 `Feed()` 调用；验证关闭该选项时反汇编或源码检查确认热路径不再分配/调用，开启时仍可编译
+- [ ] 2.5 完成本组后执行全量构建，记录新的 `xiaozhi.bin` 尺寸，验证相对 1.3 的基线继续下降或持平，且 `ota_0` 余量不小于 48 KiB
+
+## 3. 仓库卫生
+
+- [ ] 3.1 删除 `README_zh.md`、`README_ja.md`、`docs/v1/`、`docs/mcp-based-graph.jpg`；验证 `grep -rn "docs/v1\|mcp-based-graph\|README_zh\|README_ja" --include="*.md" .` 在仓库根与 `docs/` 内无有效引用
+- [ ] 3.2 删除 `partitions/v2/`；验证 `grep -rn "partitions/v2" sdkconfig sdkconfig.defaults main/ scripts/` 无输出，且 `idf.py build` 分区表仍为 `partitions/v1/16m_stackchan.csv`
+- [ ] 3.3 为过期规划文档（`docs/验证机编译验证说明.md`、`docs/开发计划.md`、`docs/开发需求文档.md`、`docs/功能描述与使用手册.md`）在文首加 `> 历史文档` 横幅并注明红外功能已移除；验证每份文档首屏可见横幅，且 `README.md` 中的文档索引与实际文件一致
+- [ ] 3.4 删除随声波配网废弃的脚本（`scripts/acoustic_check/`、`scripts/sonic_wifi_config.html`、`scripts/audio_debug_server.py`）；验证 `scripts/release.py`、`scripts/build_default_assets.py`、`scripts/gen_lang.py` 未受影响且构建通过
+- [ ] 3.5 更新 `README.md` 中过期的功能清单、脚本说明与文档链接；验证文中给出的命令与路径在清理后的仓库中真实存在
+
+## 4. 运行时缺陷修复
+
+- [ ] 4.1 修复 `~LcdDisplay` 重复释放：确认 `LcdDisplay` 与 `LvglDisplay` 析构中对同一批显示对象的释放路径，改为单一所有者释放；验证代码审查无二次 `lv_obj_del`/`free`，且构建通过
+- [ ] 4.2 修复 `LcdDisplay::subtitle_timer_` 生命周期：在析构前停止并删除定时器；验证所有创建路径都有对应销毁，构建通过
+- [ ] 4.3 修复 `protocol_` 跨任务访问：为 `CanEnterSleepMode()` 等定时器任务路径提供互斥保护或在主任务缓存结果；验证重置与查询不会并发访问同一 `unique_ptr`，构建通过
+- [ ] 4.4 修复 `BehaviorCfg` 数据竞争：对 `self.behavior.set` 的写入与动作/触摸/定时器任务的读取加锁或改用原子快照；验证所有读写点均经过同一同步入口，构建通过
+- [ ] 4.5 修复 `McpServer::tools_` 并发：确保工具注册只发生在初始化阶段，或对注册表加锁；验证运行期无并发写，构建通过
+- [ ] 4.6 将跨任务共享的 `volatile` 标志（`anim_running_`、`paused_`、`scan_running_`、`led_manual_` 等）改为 `std::atomic` 或纳入互斥保护；验证无 `volatile` 共享状态残留，构建通过
+- [ ] 4.7 为 `Camera` 基类增加虚析构，并确保 `EspVideo` 实例在板级析构时被释放；验证无新增泄漏告警，构建通过
+- [ ] 4.8 完成本组后执行全量构建并在真机冒烟：开机、配网、唤醒、一轮对话、触摸互动、舵机动作、拍照；验证无崩溃、无看门狗复位
+
+## 5. 构建配置收敛
+
+- [ ] 5.1 将 `main/CMakeLists.txt` 中 146 个 `elseif(CONFIG_BOARD_TYPE_*)` 分支收敛为仅保留 `CONFIG_BOARD_TYPE_M5STACK_CORE_S3` 分支，并保留原有 `set(BOARD_TYPE "m5stack-core-s3")` 结构；验证 `python scripts/release.py m5stack-core-s3` 仍能解析板型且不报错
+- [ ] 5.2 缩减 `main/Kconfig.projbuild` 的板型选项至实际支持的板型，删除仅被其他板型引用的子菜单；验证 `idf.py reconfigure` 后 `CONFIG_BOARD_TYPE_M5STACK_CORE_S3=y` 仍生效
+- [ ] 5.3 删除仅服务于已删模块或已废弃功能的配置项（包括已确认不再需要的 `CONFIG_USE_WECHAT_MESSAGE_STYLE` 分支对应选项）；验证 `sdkconfig` 中不再出现悬空符号，构建通过
+- [ ] 5.4 完成本组后执行全量构建，验证镜像尺寸不增加，并记录配置项数量的下降
+
+## 6. 架构拆分（行为不变）
+
+- [ ] 6.1 将 `m5stack_core_s3.cc` 中的 `shizhou_avatar` 渲染器整体迁出为独立源文件（纯移动，不改逻辑）；验证拆分前后 `nm` 中 `shizhou_avatar::` 符号集合一致，构建通过
+- [ ] 6.2 将板级 MCP 工具注册（行为、动作、LED、拍照存卡等）迁出为独立文件；验证注册的工具名称集合不变，构建通过
+- [ ] 6.3 将外设驱动（SI12T、FT6336、PY32、BMI270）按职责拆分为独立文件；验证初始化顺序不变、构建通过
+- [ ] 6.4 删除 `lcd_display.cc` 中未启用的 `CONFIG_USE_WECHAT_MESSAGE_STYLE` 分支（约 450 行）；验证默认消息样式界面与拆分前一致，构建通过
+- [ ] 6.5 完成本组后执行全量构建与真机冒烟，验证镜像尺寸变化可解释（仅因删除死分支而下降），行为与第 4 组冒烟结果一致
+
+## 7. 集成验证
+
+- [ ] 7.1 执行干净构建（`idf.py fullclean && idf.py build`），验证 `xiaozhi.bin` 小于 4,194,304 字节且余量不少于 49,152 字节
+- [ ] 7.2 对比 1.3 的 `baseline-symbols.txt` 与当前 `nm --defined-only` 输出，验证所有已删模块符号为 0、保留模块的核心符号未减少
+- [ ] 7.3 执行完整真机冒烟：开机、热点配网、唤醒词「土豆土豆」、一问一答、语音打断、触摸/摸头/摇晃、舵机扫视、拍照存卡、OTA 版本检查；验证全部通过且无异常复位
+- [ ] 7.4 更新 `README.md` 与 `CLAUDE.md` 记录本次清理的范围、镜像尺寸变化与验证结论，验证文档中引用的命令与文件均可对应
+
+## Workflow follow-up
+
+- Archive the change after the project's review requirements are satisfied.
+- Verify the archived result and confirm the two capability specs are written into `openspec/specs/`.

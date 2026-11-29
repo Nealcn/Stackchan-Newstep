@@ -6,8 +6,14 @@
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
 
+#include <mutex>
+
 class CoreS3AudioCodec : public AudioCodec {
 private:
+    // 读(采集)与写(播放)分属不同任务，串行化对同一 I2S 设备的访问。
+    // 与上游各音频 codec 保持一致（见 box_audio_codec 的 data_if_mutex_）。
+    std::mutex data_if_mutex_;
+
     const audio_codec_data_if_t* data_if_ = nullptr;
     const audio_codec_ctrl_if_t* out_ctrl_if_ = nullptr;
     const audio_codec_if_t* out_codec_if_ = nullptr;

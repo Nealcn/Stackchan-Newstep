@@ -7,7 +7,6 @@ dist/
 .devcontainer/
 sdkconfig.old
 sdkconfig
-dependencies.lock
 .env
 releases/
 main/assets/lang_config.h
@@ -18,4 +17,33 @@ main/mmap_generate_emoji.h
 *.bin
 mmap_generate_*.h
 .clangd
-.github/
+
+# agent / IDE scratch
+.memory/
+.claude/
+.scratch/
+.workbuddy/
+*.log
+
+# build artifacts (defence in depth for out-of-tree builds)
+*.o
+*.obj
+*.a
+*.elf
+*.map
+
+# editor / patch leftovers
+*~
+*.bak
+*.orig
+*.rej
+*.tmp
+
+# OS junk
+Thumbs.db
+desktop.ini
+
+# python
+__pycache__/
+.pytest_cache/
+*.egg-info/

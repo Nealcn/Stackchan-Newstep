@@ -1946,6 +1946,9 @@ private:
     //   REG_LED_RAM  (0x30+): 颜色数据起点，每颗 LED 2 字节 RGB565 little-endian
 
     void InitializePy32LedDevice() {
+        // 幂等：构造函数与 ServoRecoveryLoop 都可能调用，重复 add_device 会
+        // 泄漏旧句柄并覆盖 py32_dev_
+        if (py32_dev_ != nullptr) return;
         i2c_device_config_t dev_cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = 0x6F,
@@ -2606,6 +2609,7 @@ private:
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
+#ifdef CONFIG_STACKCHAN_I2C_DETECT
     void I2cDetect() {
         uint8_t address;
         printf("     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f\r\n");
@@ -2626,6 +2630,7 @@ private:
             printf("\r\n");
         }
     }
+#endif  // CONFIG_STACKCHAN_I2C_DETECT
 
     void InitializeAxp2101() {
         ESP_LOGI(TAG, "Init AXP2101");
@@ -2942,7 +2947,9 @@ public:
         InitializeAxp2101();
         InitializeAw9523();
         InitializePowerSaveTimer();  // 移到 Axp2101 之后，确保 pmic_ 已就绪
-        I2cDetect();
+#ifdef CONFIG_STACKCHAN_I2C_DETECT
+        I2cDetect();  // 调试用：开机扫描全部 I²C 地址（默认关闭）
+#endif
 
         py32_found_ = EnableServoPowerViaPy32(i2c_bus_);
         if (py32_found_) {
