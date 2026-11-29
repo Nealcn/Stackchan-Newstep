@@ -35,10 +35,10 @@
 
 ## 5. 构建配置收敛
 
-- [ ] 5.1 将 `main/CMakeLists.txt` 中 146 个 `elseif(CONFIG_BOARD_TYPE_*)` 分支收敛为仅保留 `CONFIG_BOARD_TYPE_M5STACK_CORE_S3` 分支，并保留原有 `set(BOARD_TYPE "m5stack-core-s3")` 结构；验证 `python scripts/release.py m5stack-core-s3` 仍能解析板型且不报错
-- [ ] 5.2 缩减 `main/Kconfig.projbuild` 的板型选项至实际支持的板型，删除仅被其他板型引用的子菜单；验证 `idf.py reconfigure` 后 `CONFIG_BOARD_TYPE_M5STACK_CORE_S3=y` 仍生效
-- [ ] 5.3 删除仅服务于已删模块或已废弃功能的配置项（包括已确认不再需要的 `CONFIG_USE_WECHAT_MESSAGE_STYLE` 分支对应选项）；验证 `sdkconfig` 中不再出现悬空符号，构建通过
-- [ ] 5.4 完成本组后执行全量构建，验证镜像尺寸不增加，并记录配置项数量的下降
+- [x] 5.1 将 `main/CMakeLists.txt` 中 146 个 `elseif(CONFIG_BOARD_TYPE_*)` 分支收敛为仅保留 `CONFIG_BOARD_TYPE_M5STACK_CORE_S3` 分支，并保留原有 `set(BOARD_TYPE "m5stack-core-s3")` 结构；验证 `python scripts/release.py m5stack-core-s3` 仍能解析板型且不报错
+- [x] 5.2 缩减 `main/Kconfig.projbuild` 的板型选项至实际支持的板型，删除仅被其他板型引用的子菜单；验证 `idf.py reconfigure` 后 `CONFIG_BOARD_TYPE_M5STACK_CORE_S3=y` 仍生效
+- [x] 5.3 删除仅服务于已删模块或已废弃功能的配置项（包括已确认不再需要的 `CONFIG_USE_WECHAT_MESSAGE_STYLE` 分支对应选项）；验证 `sdkconfig` 中不再出现悬空符号，构建通过
+- [x] 5.4 完成本组后执行全量构建，验证镜像尺寸不增加，并记录配置项数量的下降
 
 ## 6. 架构拆分（行为不变）
 
