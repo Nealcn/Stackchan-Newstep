@@ -269,6 +269,8 @@ public:
     }
 
     bool IsPaused() const { return paused_; }
+    // 是否正在跟随移动（内部 tracking_ 标志，而不是"tracker 已恢复"）
+    bool IsActivelyTracking() const { return tracking_.load(); }
     float GetYaw() const { return yaw_; }
     float GetPitch() const { return pitch_; }
 
@@ -363,7 +365,7 @@ private:
     // 默认 true: "未 Start == 已暂停"。默认 false 时 RestoreFaceTracker/SetStatus 的
     // Pause() 会走到 servo_->ResumeScan(), 摄像头不可用(未 Start, servo_ 为空)时直接空指针崩溃
     std::atomic<bool> paused_{true};
-    bool tracking_ = false;
+    std::atomic<bool> tracking_{false};
     bool has_prev_ = false;
     int no_move_count_ = 0;
     float yaw_ = 0.0f;
@@ -374,7 +376,9 @@ private:
 };
 
 bool StackChanServo::IsTracking() const {
-    return tracker_ && !tracker_->IsPaused();
+    // 仅"正在跟随移动"时返回 true。不能用 !IsPaused()：tracker 恢复但静止时
+    // get 会用 400ms 短屏蔽窗，而 SI12T 基线尚未从上次移动恢复，导致误判摸头。
+    return tracker_ && tracker_->IsActivelyTracking();
 }
 
 // Nod/Shake/Tilt 的实现已内联到 StackChanServo::RequestAction/RunAnimLoop:
@@ -721,7 +725,7 @@ constexpr int kBehMotionCooldownMax     = 600;
 constexpr int kBehTouchGuardDefault     = 1500;  // 舵机动作后触摸屏蔽窗(ms)
 constexpr int kBehTouchGuardMin         = 0;
 constexpr int kBehTouchGuardMax         = 5000;
-constexpr int kBehTouchGuardTrackingMs = 400;  // 人脸追踪期(舵机持续微动)触摸屏蔽窗(ms)
+constexpr int kBehTouchGuardTrackingMs = 800;  // 人脸追踪期(舵机持续微动)触摸屏蔽窗(ms)
 constexpr int kBehMotionGuardMs    = 500;  // 舵机活动期动作判定屏蔽窗(ms)
 
 struct BehaviorCfg {
