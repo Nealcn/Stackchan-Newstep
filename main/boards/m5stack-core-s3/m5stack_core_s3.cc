@@ -1550,7 +1550,7 @@ constexpr int kBehMotionThreshDefault   = 30;   // 单位 0.01g（30 = 0.30g）
 constexpr int kBehMotionThreshMin       = 15;
 constexpr int kBehMotionThreshMax       = 80;
 constexpr int kBehShakePeaksDefault     = 2;
-constexpr int kBehShakePeaksMin         = 2;
+constexpr int kBehShakePeaksMin         = 3;   // 下限 3: 1 秒内 2 个峰值极易被舵机/桌面震动凑出来
 constexpr int kBehShakePeaksMax         = 5;
 constexpr int kBehMotionCooldownDefault = 120;
 constexpr int kBehMotionCooldownMin     = 0;
@@ -1558,6 +1558,8 @@ constexpr int kBehMotionCooldownMax     = 600;
 constexpr int kBehTouchGuardDefault     = 1500;  // 舵机动作后触摸屏蔽窗(ms)
 constexpr int kBehTouchGuardMin         = 0;
 constexpr int kBehTouchGuardMax         = 5000;
+constexpr int kBehTouchGuardTrackingMs = 400;  // 人脸追踪期(舵机持续微动)触摸屏蔽窗(ms)
+constexpr int kBehMotionGuardMs    = 500;  // 舵机活动期动作判定屏蔽窗(ms)
 
 struct BehaviorCfg {
     int  touch_confirm_frames = kBehTouchFramesDefault;    // NVS: touch_frames
@@ -1785,9 +1787,19 @@ private:
             }
             last_ax = ax; last_ay = ay; last_az = az; last_valid = true;
 
-            // 动 = 轴变化大 OR magnitude 偏离 1g 大
-            bool moving = (delta > motion_threshold) || (fabsf(mag - 1.0f) > motion_threshold);
+            // 舵机自身动作（人脸追踪/待机扫视/点头摇头）会带来加速度尖峰，
+            // 不区分的话设备只是"转头"就会被判成"摇一摇"→ 自发给服务器发消息 →
+            // 表现为"没喊唤醒词也自己回复"。舵机活动期把阈值放大到 3 倍，
+            // 只把明显的大幅晃动当成摇一摇。
             int64_t now = esp_timer_get_time();
+            const uint32_t now_ms = (uint32_t)(now / 1000);
+            const uint32_t move_end_ms = servo_.LastMoveEndMs();
+            const int since_move_end_ms = (int)(int32_t)(uint32_t)(now_ms - move_end_ms);  // 舵机仍在移动时为负
+            const bool servo_busy = move_end_ms != 0 && since_move_end_ms < kBehMotionGuardMs;
+            const float effective_threshold = servo_busy ? motion_threshold * 3.0f : motion_threshold;
+
+            // 动 = 轴变化大 OR magnitude 偏离 1g 大
+            bool moving = (delta > effective_threshold) || (fabsf(mag - 1.0f) > effective_threshold);
             (void)log_counter;  // 诊断 log 已禁用
 
             if (!moving) {
@@ -2076,16 +2088,23 @@ private:
             }
 
             // 舵机动作期间/刚结束时，马达启停与机构位移会把 SI12T 采样基线拉偏，
-            // 这段窗口内不参与触摸判定。用"预计动作结束时刻"覆盖移动全程+尾部；
-            // 面部追踪期默认不屏蔽（听说时摸头是常见互动），guard_track=true 时也屏蔽。
+            // 这段窗口内不参与触摸判定。用"预计动作结束时刻"覆盖移动全程+尾部。
+            //
+            // 注意：人脸追踪期间舵机会持续微动(MoveTo 直写总线，不走动画循环)，
+            // 基线被拉偏后"转头"会被判成"摸头"→ 自发给服务器发消息 → 设备自己回复。
+            // 因此追踪期同样要屏蔽，只是窗口取短一些(等基线重新稳定即可)，
+            // 以免把"真的摸头"也一起屏蔽掉。
             const uint32_t now_ms = (uint32_t)(now / 1000);
             const uint32_t move_end_ms = servo_.LastMoveEndMs();
-            const int32_t since_move_end_ms = (int32_t)(uint32_t)(now_ms - move_end_ms);
-            const bool servo_recent = beh_.touch_guard_ms > 0 && move_end_ms != 0 &&
-                                      since_move_end_ms < beh_.touch_guard_ms;
+            const int since_move_end_ms = (int)(int32_t)(uint32_t)(now_ms - move_end_ms);  // 舵机仍在移动时为负
             const bool tracking = servo_.IsTracking();
-            const bool guard_now = servo_.IsAnimating() ||
-                                   (servo_recent && !(tracking && !beh_.touch_guard_skip_tracking));
+            const int guard_ms = tracking
+                ? (beh_.touch_guard_skip_tracking ? beh_.touch_guard_ms
+                                                  : kBehTouchGuardTrackingMs)
+                : beh_.touch_guard_ms;
+            const bool servo_recent = guard_ms > 0 && move_end_ms != 0 &&
+                                      since_move_end_ms < guard_ms;
+            const bool guard_now = servo_.IsAnimating() || servo_recent;
             if (guard_now) {
                 // 必须同步边沿状态并清空去抖计数，避免屏蔽结束时补一个假上升沿
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
@@ -2198,9 +2217,11 @@ private:
             "Update interaction sensitivity. Omit a field (or pass -1 for integers) to keep it unchanged. "
             "touch_confirm_frames: 1-5 consecutive 100ms polls; touch_cooldown_s: 0-60; "
             "touch_guard_ms: 0-5000 ms touch suppression after any servo movement; "
-            "touch_guard_skip_tracking: bool, also suppress while face tracking is active; "
+            "touch_guard_skip_tracking: bool, while face tracking is active use the full "
+            "touch_guard_ms window instead of the short 400ms one (face tracking moves the "
+            "head continuously and shifts the touch sensor baseline); "
             "pet_enabled: bool (head touch + screen long-press); motion_thresh_cg: 15-80 (0.15-0.80g); "
-            "shake_peaks: 2-5 peaks within 1s; motion_cooldown_s: 0-600; shake_enabled: bool. "
+            "shake_peaks: 3-5 peaks within 1s; motion_cooldown_s: 0-600; shake_enabled: bool. "
             "Returns the full updated configuration.",
             PropertyList({
                 Property("touch_confirm_frames", kPropertyTypeInteger, -1, -1, kBehTouchFramesMax),

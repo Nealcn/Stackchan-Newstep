@@ -552,6 +552,10 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
 
 void AudioService::EnableWakeWordDetection(bool enable) {
     if (!wake_word_) {
+        if (enable) {
+            ESP_LOGW(TAG, "Cannot enable wake word detection: no wake word engine loaded "
+                          "(SR models were not loaded?)");
+        }
         return;
     }
 
@@ -703,6 +707,7 @@ void AudioService::CheckAndUpdateAudioPowerState() {
 
 void AudioService::SetModelsList(srmodel_list_t* models_list) {
     models_list_ = models_list;
+    ESP_LOGI(TAG, "SetModelsList: model count=%d", models_list_ != nullptr ? models_list_->num : -1);
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     if (esp_srmodel_filter(models_list_, ESP_MN_PREFIX, NULL) != nullptr) {

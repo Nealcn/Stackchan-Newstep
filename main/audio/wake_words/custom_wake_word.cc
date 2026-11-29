@@ -100,6 +100,22 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     // Add a second wake word here if needed, e.g.:
     // commands_.push_back({"ni hao xiao zhi", "你好小智", "wake"});
 
+    // 命令词只来自 assets 分区 index.json 的 multinet_model 段。设备上的 assets 分区
+    // 可能没有该段 / 版本不一致 / 索引损坏，此时 ParseWakenetModelConfig() 只会打一条
+    // ESP_LOGE 就返回，commands_ 保持为空 —— 唤醒词会「静默失效」（模型在跑但永远不命中）。
+    // 这里回退到编译期配置，保证唤醒词不依赖 assets 分区的内容。
+    if (commands_.empty()) {
+#ifdef CONFIG_CUSTOM_WAKE_WORD
+        ESP_LOGW(TAG, "No command word parsed from assets index.json, "
+                      "fallback to build-time config: %s", CONFIG_CUSTOM_WAKE_WORD);
+        threshold_ = CONFIG_CUSTOM_WAKE_WORD_THRESHOLD / 100.0f;
+        commands_.push_back({CONFIG_CUSTOM_WAKE_WORD, CONFIG_CUSTOM_WAKE_WORD_DISPLAY, "wake"});
+#else
+        ESP_LOGE(TAG, "No wake word command available");
+        return false;
+#endif
+    }
+
     if (models_ == nullptr || models_->num == -1) {
         ESP_LOGE(TAG, "Failed to initialize wakenet model");
         return false;
@@ -118,7 +134,16 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     }
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
+    if (multinet_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to get multinet handle for model %s", mn_name_);
+        return false;
+    }
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
+    if (multinet_model_data_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create multinet model %s", mn_name_);
+        multinet_ = nullptr;
+        return false;
+    }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     ESP_LOGI(TAG, "multinet detect threshold set to %.2f", threshold_);
     esp_mn_commands_clear();
@@ -126,8 +151,10 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         esp_mn_commands_add(i + 1, commands_[i].command.c_str());
     }
     esp_mn_commands_update();
-    
+
     multinet_->print_active_speech_commands(multinet_model_data_);
+    ESP_LOGI(TAG, "[ww] init: model=%s threshold=%.2f duration=%d commands=%d",
+             mn_name_, threshold_, duration_, (int)commands_.size());
     return true;
 }
 
@@ -172,7 +199,18 @@ void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
         StoreWakeWordData(chunk);
         
         esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, chunk.data());
-        
+
+        // 调试探针（DEBUG 级，默认不输出）：打印音频电平与 MultiNet 状态
+        if (++probe_chunks_ % 500 == 0) {
+            int peak = 0;
+            for (int16_t s : chunk) {
+                int v = s < 0 ? -s : s;
+                if (v > peak) peak = v;
+            }
+            ESP_LOGD(TAG, "[ww] probe: chunks=%d peak=%d state=%d running=%d",
+                     probe_chunks_, peak, (int)mn_state, (int)running_);
+        }
+
         if (mn_state == ESP_MN_STATE_DETECTED) {
             esp_mn_results_t *mn_result = multinet_->get_results(multinet_model_data_);
             for (int i = 0; i < mn_result->num && running_; i++) {

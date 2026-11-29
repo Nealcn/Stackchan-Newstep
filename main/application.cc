@@ -10,6 +10,9 @@
 #include "assets.h"
 #include "settings.h"
 
+#include <model_path.h>
+#include <esp_timer.h>
+
 #include <cstring>
 #include <esp_log.h>
 #include <esp_system.h>
@@ -96,6 +99,30 @@ void Application::Initialize() {
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
     audio_service_.Start();
+
+    // 加载 SR 模型（MultiNet 唤醒词 / AFE 共用同一份 model list）。
+    //
+    // 背景：本 fork 里 SetModelsList() 的唯一调用者是 Assets::LoadSrmodelsFromIndex()，
+    // 而后者只被 Assets::Apply() 调用，Assets::Apply() 又只被 CheckAssetsVersion() 调用，
+    // 但 CheckAssetsVersion() 在本 fork 基线起就没有任何调用者 —— 于是
+    //   SetModelsList() 从未执行 → wake_word_ 恒为 nullptr
+    //   → EnableWakeWordDetection() 直接 return → 麦克风数据从不进入唤醒模型
+    //   → 待机语音唤醒从未真正工作过。
+    //
+    // 这里直接从 "model" 分区加载模型，不经过 Assets::Apply()，因此
+    // 不会去应用 assets 里的字体/emoji/skin（历史版本正是这一步导致设备频繁崩溃）。
+    // "model" 分区由 flasher_args 在 0x10000 烧入 srmodels.bin（mn6_cn / wn9 / fst）。
+    {
+        int64_t t0 = esp_timer_get_time();
+        auto models = esp_srmodel_init("model");
+        ESP_LOGI(TAG, "esp_srmodel_init('model') took %ld ms", (long)((esp_timer_get_time() - t0) / 1000));
+        if (models != nullptr) {
+            ESP_LOGI(TAG, "Loaded SR models from 'model' partition, count=%d", models->num);
+            audio_service_.SetModelsList(models);
+        } else {
+            ESP_LOGE(TAG, "Failed to load SR models from 'model' partition");
+        }
+    }
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
