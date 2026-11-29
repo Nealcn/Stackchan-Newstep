@@ -38,3 +38,13 @@ false 再触发 `disconnect_callback_`；此时外层 `Disconnect()` 会因
 
 **恢复方式**:同上一节，把 esp-ml307-patch/ 下文件复制回
 `managed_components/78__esp-ml307/` 对应路径。
+
+## 本地组件覆盖（2026-11-29 起）
+
+已打补丁的 `78__esp-ml307` 同时以本地组件形式放在
+`components/78__esp-ml307/` 并纳入版本控制。ESP-IDF 会优先使用本地组件，
+组件管理器不会再回源覆盖它（已验证：删除 `managed_components/78__esp-ml307`
+后构建仍成功且不会重新下载）。
+
+`esp-ml307-patch/` 保留为与上游的差异记录；上游升级时按此对照更新本地组件。
+注意：`dependencies.lock` 会把该依赖记录为本地绝对路径，换机器后首次构建会自动刷新。

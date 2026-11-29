@@ -1,25 +1,9 @@
 dependencies:
   78/esp-ml307:
-    component_hash: 5443836acc5bb9478d9d93c8178cd52a0a53be13470e006656d751e96cf33f9c
-    dependencies:
-    - name: 78/uart-uhci
-      registry_url: https://components.espressif.com
-      require: private
-      rules:
-      - if: target not in [esp32]
-      version: ^0.3.2
-    - matches:
-      - if: idf_version >=6.0
-      name: espressif/mqtt
-      registry_url: https://components.espressif.com
-      require: private
-      version: ^1.0.0
-    - name: idf
-      require: private
-      version: '>=5.5.2'
+    dependencies: []
     source:
-      registry_url: https://components.espressif.com/
-      type: service
+      path: D:\StackchanNew\Stackchan\components\78__esp-ml307
+      type: local
     version: 3.6.6
   78/esp-wifi-connect:
     component_hash: 2774077ebdc43a871ad134b9048aaeb59b10d4599e839be2b5a634f5b2a023e9
@@ -76,7 +60,7 @@ dependencies:
       require: private
       version: '>=5.5.2'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 0.3.3
   78/xiaozhi-fonts:
@@ -964,6 +948,7 @@ direct_dependencies:
 - 78/esp-wifi-connect
 - 78/esp_lcd_nv3023
 - 78/uart-eth-modem
+- 78/uart-uhci
 - 78/xiaozhi-fonts
 - espressif/adc_battery_estimation
 - espressif/bmi270_sensor
@@ -1008,6 +993,6 @@ direct_dependencies:
 - waveshare/esp_lcd_sh8601
 - waveshare/esp_lcd_touch_cst9217
 - wvirgil123/sscma_client
-manifest_hash: 403f144f401b32013a7d5aad6f94eae297a719bd43902f136eb90de7d30e80bb
+manifest_hash: aaef1da64a085edf8c698f31b4e50d0cc2b817674e4dda18682cb904913bb9d0
 target: esp32s3
 version: 2.0.0
