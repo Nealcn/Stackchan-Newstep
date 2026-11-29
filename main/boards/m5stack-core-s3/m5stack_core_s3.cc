@@ -72,6 +72,10 @@ class FaceTracker;
 // 头部动作类型: RequestAction 的排队单位(诊断编号 0=无 1=nod 2=shake 3=tilt)
 enum class HeadAction { kNone = 0, kNod, kShake, kTilt };
 
+// 舵机停下后, 电容触摸基线仍会继续漂移所需的额外静默期(ms)。
+// 与舵机动作时长 time_ms 无关: time_ms 只是"舵机走完动作要多久"。
+constexpr uint32_t kServoBaselineSettleMs = 800;
+
 class StackChanServo {
 public:
     bool Begin() {
@@ -120,6 +124,10 @@ public:
         last_pitch_ = pitch_deg;
         // 预计动作结束时刻: SI12T 触摸判定据此屏蔽（覆盖移动全程 + 尾部）
         last_move_end_ms_ = (uint32_t)(esp_timer_get_time() / 1000) + (uint32_t)time_ms;
+        // 电容触摸基线稳定时刻: 舵机停下后基线仍会漂移, 需要额外的静默期。
+        // 与"动作结束时刻"语义不同(time_ms 只是舵机走完动作的时长), 故单独记录。
+        last_settle_ms_ = (uint32_t)(esp_timer_get_time() / 1000) +
+                          (uint32_t)time_ms + kServoBaselineSettleMs;
     }
 
     void PauseScan() {
@@ -147,6 +155,8 @@ public:
     bool IsAnimating() const { return anim_running_; }
     // 预计动作结束时刻(ms, 32 位回绕安全); 0 = 启动后尚未动作
     uint32_t LastMoveEndMs() const { return last_move_end_ms_; }
+    // 舵机停下后电容基线稳定时刻(ms, 32 位回绕安全); 0 = 启动后尚未动作
+    uint32_t LastSettleMs() const { return last_settle_ms_; }
     // 人脸跟随是否处于活动状态（需要 FaceTracker 完整类型，定义在类外）
     bool IsTracking() const;
     // 诊断: 当前动作/排队动作(0=无 1=nod 2=shake 3=tilt), 供 self.get_servo_state
@@ -232,6 +242,7 @@ private:
     std::mutex bus_mtx_;   // 仅保护单次 SCS 事务
     int last_yaw_ = 0, last_pitch_ = 30;             // MoveTo 更新, 供动画取基准
     std::atomic<uint32_t> last_move_end_ms_{0};      // 动作预计结束时刻(ms)，SI12T 屏蔽用
+    std::atomic<uint32_t> last_settle_ms_{0};        // 舵机停下后基线稳定时刻(ms)，SI12T 屏蔽用
     std::function<void()> on_anim_done_;
 };
 
@@ -1269,23 +1280,29 @@ private:
             }
 
             // 舵机动作期间/刚结束时，马达启停与机构位移会把 SI12T 采样基线拉偏，
-            // 这段窗口内不参与触摸判定。用"预计动作结束时刻"覆盖移动全程+尾部。
+            // 这段窗口内不参与触摸判定。
+            //
+            // 用"基线稳定时刻"(LastSettleMs) 而非"动作结束时刻": 舵机停下后
+            // 电容基线仍会继续漂移一段时间，只按动作结束判定会在基线未稳时误判摸头。
             //
             // 注意：人脸追踪期间舵机会持续微动(MoveTo 直写总线，不走动画循环)，
             // 基线被拉偏后"转头"会被判成"摸头"→ 自发给服务器发消息 → 设备自己回复。
             // 因此追踪期同样要屏蔽，只是窗口取短一些(等基线重新稳定即可)，
             // 以免把"真的摸头"也一起屏蔽掉。
             const uint32_t now_ms = (uint32_t)(now / 1000);
-            const uint32_t move_end_ms = servo_.LastMoveEndMs();
-            const int since_move_end_ms = (int)(int32_t)(uint32_t)(now_ms - move_end_ms);  // 舵机仍在移动时为负
+            const uint32_t settle_ms = servo_.LastSettleMs();
+            const int since_settle_ms = (int)(int32_t)(uint32_t)(now_ms - settle_ms);
             const bool tracking = servo_.IsTracking();
             const int guard_ms = tracking
                 ? (beh.touch_guard_skip_tracking ? beh.touch_guard_ms
                                                  : kBehTouchGuardTrackingMs)
                 : beh.touch_guard_ms;
-            const bool servo_recent = guard_ms > 0 && move_end_ms != 0 &&
-                                      since_move_end_ms < guard_ms;
-            const bool guard_now = servo_.IsAnimating() || servo_recent;
+            const bool servo_recent = guard_ms > 0 && settle_ms != 0 &&
+                                      since_settle_ms < guard_ms;
+            // 设备自身发声时喇叭震动会扰动电容基线，播报期间不判定摸头
+            const bool speaking = Application::GetInstance().GetDeviceState() ==
+                                  kDeviceStateSpeaking;
+            const bool guard_now = servo_.IsAnimating() || servo_recent || speaking;
             if (guard_now) {
                 // 必须同步边沿状态并清空去抖计数，避免屏蔽结束时补一个假上升沿
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
@@ -1918,12 +1935,19 @@ private:
         const int64_t PET_TOUCH_MS = 1500;
         const int64_t DOUBLE_CLICK_MS = 500;       // 双击窗口放宽
         const int SWIPE_THRESHOLD_PX = 20;         // 滑动门槛降低
-        const int PET_MOVE_THRESHOLD_PX = 3;
+        const int PET_MOVE_THRESHOLD_PX = 8;       // 长按摸头的位移门槛(相对按下点净位移)
         const int CLICK_MAX_MOVE_PX = 5;           // 短按/双击允许的最大位移：超过就不算短按了
 
-        // Update touch point (void, no error check needed)
-        ft6336_->UpdateTouchPoint();
+        // Update touch point；I2C 读失败时保留上一帧，不参与本次判定
+        if (!ft6336_->UpdateTouchPoint()) {
+            return;
+        }
         auto& touch_point = ft6336_->GetTouchPoint();
+
+        // 设备自身播报时喇叭震动会扰动电容触摸基线，可能产生假触摸；
+        // 播报期间不判定长按摸头，避免"自己说话→自己被摸头→再说话"的循环。
+        const bool speaking = Application::GetInstance().GetDeviceState() ==
+                              kDeviceStateSpeaking;
 
         // 待定单击超过双击窗口 → 执行单击（ToggleChat）
         if (pending_single_release_ && (now - pending_single_release_time_) > DOUBLE_CLICK_MS) {
@@ -1959,16 +1983,21 @@ private:
             touch_total_move_ = 0;
         }
         else if (touch_point.num > 0 && was_touched_) {
-            // 按住中 — 累积移动距离
-            touch_total_move_ += abs(touch_point.x - touch_last_x_) + abs(touch_point.y - touch_last_y_);
+            // 按住中 — 相对"按下点"的净位移。
+            // 不用逐帧累加：20ms 轮询下 1px 抖动在 1.5s 内可累加到 75px，
+            // 会让"手指没动但读数抖动"直接越过阈值（曾导致误摸头）。
+            touch_total_move_ = abs(touch_point.x - touch_start_x_) +
+                               abs(touch_point.y - touch_start_y_);
             touch_last_x_ = touch_point.x;
             touch_last_y_ = touch_point.y;
 
             // 长按摸头（要手指有移动，不算被物体压）；受 pet_enabled 总开关控制
-            if (!pet_triggered_ && beh.pet_enabled) {
+            if (!pet_triggered_ && beh.pet_enabled && !speaking) {
                 int64_t held = now - touch_start_time_;
                 if (held >= PET_TOUCH_MS && touch_total_move_ >= PET_MOVE_THRESHOLD_PX) {
                     pet_triggered_ = true;
+                    ESP_LOGI(TAG, "FT6336 pet: held=%lldms move=%d",
+                             (long long)held, touch_total_move_);
                     static_cast<M5StackAvatarDisplay*>(display_)->OnPetted();
                     SendUserMessage("主人摸了摸土豆的头");
                 }

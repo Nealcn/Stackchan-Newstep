@@ -12,7 +12,8 @@ protected:
 
     void WriteReg(uint8_t reg, uint8_t value);
     uint8_t ReadReg(uint8_t reg);
-    void ReadRegs(uint8_t reg, uint8_t* buffer, size_t length);
+    // 返回 false 表示读取失败，buffer 内容不可信（可能只写了一部分）
+    bool ReadRegs(uint8_t reg, uint8_t* buffer, size_t length);
 };
 
 #endif // I2C_DEVICE_H

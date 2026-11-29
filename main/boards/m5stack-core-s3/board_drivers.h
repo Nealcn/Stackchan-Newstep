@@ -95,11 +95,15 @@ public:
         delete[] read_buffer_;
     }
 
-    void UpdateTouchPoint() {
-        ReadRegs(0x02, read_buffer_, 6);
+    // 返回 false 表示本次读取失败，触摸点未更新（调用方应沿用上一帧或跳过）
+    bool UpdateTouchPoint() {
+        if (!ReadRegs(0x02, read_buffer_, 6)) {
+            return false;
+        }
         tp_.num = read_buffer_[0] & 0x0F;
         tp_.x = ((read_buffer_[1] & 0x0F) << 8) | read_buffer_[2];
         tp_.y = ((read_buffer_[3] & 0x0F) << 8) | read_buffer_[4];
+        return true;
     }
 
     inline const TouchPoint_t& GetTouchPoint() {
