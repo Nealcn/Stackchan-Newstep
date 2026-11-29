@@ -135,6 +135,8 @@ private:
 
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
+    // 保护 protocol_ 的跨任务访问：主任务可能重建/释放它，而定时器任务会查询音频通道状态
+    std::mutex protocol_mutex_;
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;

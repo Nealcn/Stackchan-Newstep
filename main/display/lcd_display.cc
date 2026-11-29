@@ -203,7 +203,23 @@ LcdDisplay::~LcdDisplay() {
     if (preview_timer_ != nullptr) {
         esp_timer_stop(preview_timer_);
         esp_timer_delete(preview_timer_);
+        preview_timer_ = nullptr;
     }
+
+    // 字幕定时器必须先停再删，否则回调可能落在即将销毁的 LVGL 对象上
+    if (subtitle_timer_ != nullptr) {
+        esp_timer_stop(subtitle_timer_);
+        esp_timer_delete(subtitle_timer_);
+        subtitle_timer_ = nullptr;
+    }
+
+    // network/status/notification/mute/battery 等标签是 top_bar_/status_bar_ 的子对象，
+    // 删除父对象时已一并释放。清空基类指针，避免 ~LvglDisplay 再次 lv_obj_del（use-after-free）。
+    network_label_ = nullptr;
+    status_label_ = nullptr;
+    notification_label_ = nullptr;
+    mute_label_ = nullptr;
+    battery_label_ = nullptr;
 
     if (preview_image_ != nullptr) {
         lv_obj_del(preview_image_);

@@ -29,6 +29,7 @@
 #include "esp_video.h"
 #include "lvgl.h"
 #include <mutex>       // std::mutex: 舵机动画/总线互斥
+#include <atomic>      // 跨任务标志
 #include <functional>
 #include "SCSCL.h"
 #include "i2c_bus.h"
@@ -223,14 +224,14 @@ private:
     SCSCL bus_;
     esp_timer_handle_t idle_timer_ = nullptr;
     FaceTracker* tracker_ = nullptr;
-    bool scan_running_ = false;
-    volatile bool anim_running_ = false;             // IsAnimating() 无锁读
+    std::atomic<bool> scan_running_{false};
+    std::atomic<bool> anim_running_{false};          // IsAnimating() 跨任务读
     HeadAction anim_action_ = HeadAction::kNone;     // anim_mtx_ 保护
     HeadAction pending_action_ = HeadAction::kNone;  // anim_mtx_ 保护
     std::mutex anim_mtx_;  // 仅保护闩锁/排队字段, 绝不跨 MoveTo/vTaskDelay
     std::mutex bus_mtx_;   // 仅保护单次 SCS 事务
     int last_yaw_ = 0, last_pitch_ = 30;             // MoveTo 更新, 供动画取基准
-    volatile uint32_t last_move_end_ms_ = 0;         // 动作预计结束时刻(ms)，SI12T 屏蔽用
+    std::atomic<uint32_t> last_move_end_ms_{0};      // 动作预计结束时刻(ms)，SI12T 屏蔽用
     std::function<void()> on_anim_done_;
 };
 
@@ -361,7 +362,7 @@ private:
     TaskHandle_t task_ = nullptr;
     // 默认 true: "未 Start == 已暂停"。默认 false 时 RestoreFaceTracker/SetStatus 的
     // Pause() 会走到 servo_->ResumeScan(), 摄像头不可用(未 Start, servo_ 为空)时直接空指针崩溃
-    volatile bool paused_ = true;
+    std::atomic<bool> paused_{true};
     bool tracking_ = false;
     bool has_prev_ = false;
     int no_move_count_ = 0;
@@ -1595,7 +1596,7 @@ private:
     bool py32_found_ = false;
     // ---- PY32 持久 I2C 设备句柄（控 LED + 其他扩展）----
     i2c_master_dev_handle_t py32_dev_ = nullptr;
-    bool led_manual_ = false;
+    std::atomic<bool> led_manual_{false};
     // ---- BMI270 (IMU) ----
     i2c_master_dev_handle_t bmi_i2c_dev_ = nullptr;
     struct bmi2_dev bmi_dev_storage_ = {};
@@ -1612,6 +1613,12 @@ private:
     uint8_t si12t_last_state_ = 0;
     // ---- 可持久化交互灵敏度配置（NVS namespace "behav"）----
     BehaviorCfg beh_;
+    mutable std::mutex beh_mutex_;  // MCP 协议任务写，动作/触摸任务读
+
+    BehaviorCfg SnapshotBehavior() const {
+        std::lock_guard<std::mutex> lock(beh_mutex_);
+        return beh_;
+    }
     bool servo_ok_ = false;
     bool low_batt_warned_ = false;
     bool exit_sleep_pending_ = false;
@@ -1633,6 +1640,7 @@ private:
 
     // ---- 交互灵敏度配置：NVS 读写（Settings 局部作用域，析构时 commit）----
     void LoadBehaviorCfg() {
+        std::lock_guard<std::mutex> lock(beh_mutex_);
         Settings s("behav");  // 只读；namespace 不存在时 handle=0，Get* 返回默认值
         beh_.touch_confirm_frames = ClampInt(
             s.GetInt("touch_frames", kBehTouchFramesDefault), kBehTouchFramesMin, kBehTouchFramesMax);
@@ -1657,30 +1665,32 @@ private:
     }
 
     void SaveBehaviorCfg() {
+        const BehaviorCfg cfg = SnapshotBehavior();
         Settings s("behav", true);
-        s.SetInt("touch_frames", beh_.touch_confirm_frames);
-        s.SetInt("touch_cool_s", beh_.touch_cooldown_s);
-        s.SetInt("touch_guard_ms", beh_.touch_guard_ms);
-        s.SetBool("guard_track", beh_.touch_guard_skip_tracking);
-        s.SetBool("pet_en", beh_.pet_enabled);
-        s.SetInt("motion_cg", beh_.motion_thresh_cg);
-        s.SetInt("shake_peaks", beh_.shake_peaks);
-        s.SetInt("motion_cool_s", beh_.motion_cooldown_s);
-        s.SetBool("shake_en", beh_.shake_enabled);
+        s.SetInt("touch_frames", cfg.touch_confirm_frames);
+        s.SetInt("touch_cool_s", cfg.touch_cooldown_s);
+        s.SetInt("touch_guard_ms", cfg.touch_guard_ms);
+        s.SetBool("guard_track", cfg.touch_guard_skip_tracking);
+        s.SetBool("pet_en", cfg.pet_enabled);
+        s.SetInt("motion_cg", cfg.motion_thresh_cg);
+        s.SetInt("shake_peaks", cfg.shake_peaks);
+        s.SetInt("motion_cool_s", cfg.motion_cooldown_s);
+        s.SetBool("shake_en", cfg.shake_enabled);
         ESP_LOGI(TAG, "behavior cfg saved");
     }
 
     cJSON* BehaviorCfgToJson() const {
+        const BehaviorCfg cfg = SnapshotBehavior();
         cJSON* j = cJSON_CreateObject();
-        cJSON_AddNumberToObject(j, "touch_confirm_frames", beh_.touch_confirm_frames);
-        cJSON_AddNumberToObject(j, "touch_cooldown_s", beh_.touch_cooldown_s);
-        cJSON_AddNumberToObject(j, "touch_guard_ms", beh_.touch_guard_ms);
-        cJSON_AddBoolToObject(j, "touch_guard_skip_tracking", beh_.touch_guard_skip_tracking);
-        cJSON_AddBoolToObject(j, "pet_enabled", beh_.pet_enabled);
-        cJSON_AddNumberToObject(j, "motion_thresh_cg", beh_.motion_thresh_cg);
-        cJSON_AddNumberToObject(j, "shake_peaks", beh_.shake_peaks);
-        cJSON_AddNumberToObject(j, "motion_cooldown_s", beh_.motion_cooldown_s);
-        cJSON_AddBoolToObject(j, "shake_enabled", beh_.shake_enabled);
+        cJSON_AddNumberToObject(j, "touch_confirm_frames", cfg.touch_confirm_frames);
+        cJSON_AddNumberToObject(j, "touch_cooldown_s", cfg.touch_cooldown_s);
+        cJSON_AddNumberToObject(j, "touch_guard_ms", cfg.touch_guard_ms);
+        cJSON_AddBoolToObject(j, "touch_guard_skip_tracking", cfg.touch_guard_skip_tracking);
+        cJSON_AddBoolToObject(j, "pet_enabled", cfg.pet_enabled);
+        cJSON_AddNumberToObject(j, "motion_thresh_cg", cfg.motion_thresh_cg);
+        cJSON_AddNumberToObject(j, "shake_peaks", cfg.shake_peaks);
+        cJSON_AddNumberToObject(j, "motion_cooldown_s", cfg.motion_cooldown_s);
+        cJSON_AddBoolToObject(j, "shake_enabled", cfg.shake_enabled);
         return j;  // 所有权交给 McpTool::Call（打印后释放）
     }
 
@@ -1755,11 +1765,12 @@ private:
             vTaskDelay(pdMS_TO_TICKS(100));
             if (!bmi_handle_) continue;
 
-            // 运行时配置快照：100ms 周期；ESP32-S3 上对齐 32 位读写是原子的
-            const float   motion_threshold       = beh_.motion_thresh_cg / 100.0f;
-            const int     shake_peaks_to_trigger = beh_.shake_peaks;
-            const int64_t global_cooldown_us     = (int64_t)beh_.motion_cooldown_s * 1000000LL;
-            const bool    shake_enabled          = beh_.shake_enabled;
+            // 运行时配置快照：100ms 周期，经互斥锁取得一致副本
+            const BehaviorCfg beh = SnapshotBehavior();
+            const float   motion_threshold       = beh.motion_thresh_cg / 100.0f;
+            const int     shake_peaks_to_trigger = beh.shake_peaks;
+            const int64_t global_cooldown_us     = (int64_t)beh.motion_cooldown_s * 1000000LL;
+            const bool    shake_enabled          = beh.shake_enabled;
 
             struct bmi2_sens_data accel;
             int8_t rd = bmi2_get_sensor_data(&accel, bmi_handle_);
@@ -2082,8 +2093,9 @@ private:
             if (!si12t_dev_) continue;
             uint8_t out = Si12tReadReg(0x10);
             int64_t now = esp_timer_get_time();
+            const BehaviorCfg beh = SnapshotBehavior();
 
-            if (!beh_.pet_enabled) {
+            if (!beh.pet_enabled) {
                 // 总开关关闭：不识别触摸，但仍更新边沿状态，重新开启时不会误判
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
                 si12t_last_state_ = out;
@@ -2102,9 +2114,9 @@ private:
             const int since_move_end_ms = (int)(int32_t)(uint32_t)(now_ms - move_end_ms);  // 舵机仍在移动时为负
             const bool tracking = servo_.IsTracking();
             const int guard_ms = tracking
-                ? (beh_.touch_guard_skip_tracking ? beh_.touch_guard_ms
-                                                  : kBehTouchGuardTrackingMs)
-                : beh_.touch_guard_ms;
+                ? (beh.touch_guard_skip_tracking ? beh.touch_guard_ms
+                                                 : kBehTouchGuardTrackingMs)
+                : beh.touch_guard_ms;
             const bool servo_recent = guard_ms > 0 && move_end_ms != 0 &&
                                       since_move_end_ms < guard_ms;
             const bool guard_now = servo_.IsAnimating() || servo_recent;
@@ -2115,8 +2127,8 @@ private:
                 continue;
             }
 
-            const int confirm_frames = beh_.touch_confirm_frames;
-            const int64_t cooldown_us = (int64_t)beh_.touch_cooldown_s * 1000000LL;
+            const int confirm_frames = beh.touch_confirm_frames;
+            const int64_t cooldown_us = (int64_t)beh.touch_cooldown_s * 1000000LL;
             for (int zone = 0; zone < 3; zone++) {
                 uint8_t cur = (out >> (zone * 2)) & 0x03;
                 uint8_t prev = (si12t_last_state_ >> (zone * 2)) & 0x03;
@@ -2151,7 +2163,7 @@ private:
                 };
                 const char* msg = msgs[esp_random() % 7];
                 ESP_LOGI(TAG, "SI12T touch -> %s (frames=%d cooldown=%ds)",
-                         msg, confirm_frames, beh_.touch_cooldown_s);
+                         msg, confirm_frames, beh.touch_cooldown_s);
                 SendUserMessage(msg);
                 last_touch_time = now;
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
@@ -2238,6 +2250,8 @@ private:
                 Property("shake_enabled",        kPropertyTypeBoolean, false),
             }),
             [this](const PropertyList& props) -> ReturnValue {
+                {
+                std::lock_guard<std::mutex> lock(beh_mutex_);
                 auto apply_int = [&](const char* name, int lo, int hi, int& field) {
                     int v = props[name].value<int>();
                     if (v >= 0) field = ClampInt(v, lo, hi);
@@ -2263,12 +2277,14 @@ private:
                 if (props["shake_enabled"].provided()) {
                     beh_.shake_enabled = props["shake_enabled"].value<bool>();
                 }
+                }  // 释放 beh_mutex_
 
                 SaveBehaviorCfg();
+                const BehaviorCfg cfg = SnapshotBehavior();
                 ESP_LOGI(TAG, "MCP behavior.set applied: touch_frames=%d touch_cool=%ds guard=%dms track_guard=%d pet=%d motion_cg=%d shake_peaks=%d motion_cool=%ds shake=%d",
-                         beh_.touch_confirm_frames, beh_.touch_cooldown_s, beh_.touch_guard_ms,
-                         (int)beh_.touch_guard_skip_tracking, (int)beh_.pet_enabled,
-                         beh_.motion_thresh_cg, beh_.shake_peaks, beh_.motion_cooldown_s, (int)beh_.shake_enabled);
+                         cfg.touch_confirm_frames, cfg.touch_cooldown_s, cfg.touch_guard_ms,
+                         (int)cfg.touch_guard_skip_tracking, (int)cfg.pet_enabled,
+                         cfg.motion_thresh_cg, cfg.shake_peaks, cfg.motion_cooldown_s, (int)cfg.shake_enabled);
                 return BehaviorCfgToJson();
             });
     }
@@ -2720,6 +2736,7 @@ private:
     }
 
     void PollTouchpad() {
+        const BehaviorCfg beh = SnapshotBehavior();
         // 唤醒后的抑制期内不处理任何触摸事件，避免唤醒延续被误识别为新点击
         int64_t now = esp_timer_get_time() / 1000;
         if (now < wakeup_grace_until_ms_) {
@@ -2782,7 +2799,7 @@ private:
             touch_last_y_ = touch_point.y;
 
             // 长按摸头（要手指有移动，不算被物体压）；受 pet_enabled 总开关控制
-            if (!pet_triggered_ && beh_.pet_enabled) {
+            if (!pet_triggered_ && beh.pet_enabled) {
                 int64_t held = now - touch_start_time_;
                 if (held >= PET_TOUCH_MS && touch_total_move_ >= PET_MOVE_THRESHOLD_PX) {
                     pet_triggered_ = true;

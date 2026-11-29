@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <thread>
 #include <queue>
+#include <mutex>
 #include <mbedtls/base64.h>
 
 #include <cJSON.h>
@@ -353,6 +354,8 @@ private:
     void GetToolsList(int id, const std::string& cursor, bool list_user_only_tools);
     void DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments);
 
+    // 保护 tools_：正常初始化在主任务注册，舵机恢复任务可能补注册，协议任务会遍历
+    mutable std::mutex tools_mutex_;
     std::vector<McpTool*> tools_;
     std::queue<int> pending_async_;  // 挂起的异步工具调用 id(FIFO)
 };

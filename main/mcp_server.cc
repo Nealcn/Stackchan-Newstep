@@ -294,6 +294,7 @@ void McpServer::AddUserOnlyTools() {
 }
 
 void McpServer::AddTool(McpTool* tool) {
+    std::lock_guard<std::mutex> lock(tools_mutex_);
     // Prevent adding duplicate tools
     if (std::find_if(tools_.begin(), tools_.end(), [tool](const McpTool* t) { return t->name() == tool->name(); }) != tools_.end()) {
         ESP_LOGW(TAG, "Tool %s already added", tool->name().c_str());
@@ -448,6 +449,7 @@ void McpServer::ReplyError(int id, const std::string& message) {
 }
 
 void McpServer::GetToolsList(int id, const std::string& cursor, bool list_user_only_tools) {
+    std::lock_guard<std::mutex> lock(tools_mutex_);
     const int max_payload_size = 8000;
     std::string json = "{\"tools\":[";
     
@@ -504,18 +506,23 @@ void McpServer::GetToolsList(int id, const std::string& cursor, bool list_user_o
 }
 
 void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments) {
-    auto tool_iter = std::find_if(tools_.begin(), tools_.end(), 
-                                 [&tool_name](const McpTool* tool) { 
-                                     return tool->name() == tool_name; 
-                                 });
-    
-    if (tool_iter == tools_.end()) {
-        ESP_LOGE(TAG, "tools/call: Unknown tool: %s", tool_name.c_str());
-        ReplyError(id, "Unknown tool: " + tool_name);
-        return;
+    McpTool* tool = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(tools_mutex_);
+        auto tool_iter = std::find_if(tools_.begin(), tools_.end(),
+                                     [&tool_name](const McpTool* t) {
+                                         return t->name() == tool_name;
+                                     });
+
+        if (tool_iter == tools_.end()) {
+            ESP_LOGE(TAG, "tools/call: Unknown tool: %s", tool_name.c_str());
+            ReplyError(id, "Unknown tool: " + tool_name);
+            return;
+        }
+        tool = *tool_iter;
     }
 
-    PropertyList arguments = (*tool_iter)->properties();
+    PropertyList arguments = tool->properties();
     try {
         for (auto& argument : arguments) {
             bool found = false;
@@ -547,11 +554,11 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
 
     // Use main thread to call the tool
     auto& app = Application::GetInstance();
-    app.Schedule([this, id, tool_iter, arguments = std::move(arguments)]() {
+    app.Schedule([this, id, tool, arguments = std::move(arguments)]() {
         try {
-            std::string result = (*tool_iter)->Call(arguments);
+            std::string result = tool->Call(arguments);
             // 异步工具:回调返回 kAsyncMarker 表示已异步启动,挂起本调用稍后由外部回复
-            if ((*tool_iter)->async() && result.find(McpServer::kAsyncMarker) != std::string::npos) {
+            if (tool->async() && result.find(McpServer::kAsyncMarker) != std::string::npos) {
                 pending_async_.push(id);
                 return;
             }
