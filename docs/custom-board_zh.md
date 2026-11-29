@@ -99,7 +99,7 @@ mkdir main/boards/my-custom-board
                 // 特别 Flash 大小配置
                 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
                 // 特别分区表配置
-                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\""
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v1/16m_stackchan.csv\""
             ]
         }
     ]
@@ -118,10 +118,8 @@ mkdir main/boards/my-custom-board
 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y"   // 8MB Flash
 "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y"  // 16MB Flash
 
-// 分区表
-"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/4m.csv\""  // 4MB 分区表
-"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\""  // 8MB 分区表
-"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m.csv\"" // 16MB 分区表
+// 分区表（本 fork 仅提供 partitions/v1/16m_stackchan.csv）
+"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v1/16m_stackchan.csv\""  // 16MB 堆叠分区表
 
 // 语言配置
 "CONFIG_LANGUAGE_EN_US=y"  // 英语

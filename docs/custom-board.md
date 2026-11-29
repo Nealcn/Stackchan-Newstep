@@ -99,7 +99,7 @@ Example (from `lichuang-c3-dev`):
             "name": "my-custom-board",
             "sdkconfig_append": [
                 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
-                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\""
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v1/16m_stackchan.csv\""
             ]
         }
     ]
@@ -119,10 +119,8 @@ Example (from `lichuang-c3-dev`):
 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y"
 "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y"
 
-// Partition table
-"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/4m.csv\""
-"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\""
-"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m.csv\""
+// Partition table (this fork ships partitions/v1/16m_stackchan.csv)
+"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v1/16m_stackchan.csv\""
 
 // Language
 "CONFIG_LANGUAGE_EN_US=y"

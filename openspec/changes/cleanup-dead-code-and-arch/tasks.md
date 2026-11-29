@@ -16,11 +16,11 @@
 
 ## 3. 仓库卫生
 
-- [ ] 3.1 删除 `README_zh.md`、`README_ja.md`、`docs/v1/`、`docs/mcp-based-graph.jpg`；验证 `grep -rn "docs/v1\|mcp-based-graph\|README_zh\|README_ja" --include="*.md" .` 在仓库根与 `docs/` 内无有效引用
-- [ ] 3.2 删除 `partitions/v2/`；验证 `grep -rn "partitions/v2" sdkconfig sdkconfig.defaults main/ scripts/` 无输出，且 `idf.py build` 分区表仍为 `partitions/v1/16m_stackchan.csv`
-- [ ] 3.3 为过期规划文档（`docs/验证机编译验证说明.md`、`docs/开发计划.md`、`docs/开发需求文档.md`、`docs/功能描述与使用手册.md`）在文首加 `> 历史文档` 横幅并注明红外功能已移除；验证每份文档首屏可见横幅，且 `README.md` 中的文档索引与实际文件一致
-- [ ] 3.4 删除随声波配网废弃的脚本（`scripts/acoustic_check/`、`scripts/sonic_wifi_config.html`、`scripts/audio_debug_server.py`）；验证 `scripts/release.py`、`scripts/build_default_assets.py`、`scripts/gen_lang.py` 未受影响且构建通过
-- [ ] 3.5 更新 `README.md` 中过期的功能清单、脚本说明与文档链接；验证文中给出的命令与路径在清理后的仓库中真实存在
+- [x] 3.1 删除 `README_zh.md`、`README_ja.md`、`docs/v1/`、`docs/mcp-based-graph.jpg`；验证 `grep -rn "docs/v1\|mcp-based-graph\|README_zh\|README_ja" --include="*.md" .` 在仓库根与 `docs/` 内无有效引用
+- [x] 3.2 删除 `partitions/v2/`；验证 `grep -rn "partitions/v2" sdkconfig sdkconfig.defaults main/ scripts/` 无输出，且 `idf.py build` 分区表仍为 `partitions/v1/16m_stackchan.csv`
+- [x] 3.3 为过期规划文档（`docs/验证机编译验证说明.md`、`docs/开发计划.md`、`docs/开发需求文档.md`、`docs/功能描述与使用手册.md`）在文首加 `> 历史文档` 横幅并注明红外功能已移除；验证每份文档首屏可见横幅，且 `README.md` 中的文档索引与实际文件一致
+- [x] 3.4 删除随声波配网废弃的脚本（`scripts/acoustic_check/`、`scripts/sonic_wifi_config.html`）；`scripts/audio_debug_server.py` 保留（AudioDebugger 调试选项仍受支持）。验证 `scripts/release.py`、`scripts/build_default_assets.py`、`scripts/gen_lang.py` 未受影响且构建通过
+- [x] 3.5 更新 `README.md` 中过期的功能清单、脚本说明与文档链接；验证文中给出的命令与路径在清理后的仓库中真实存在
 
 ## 4. 运行时缺陷修复
 
