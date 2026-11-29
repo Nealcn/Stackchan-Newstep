@@ -21,14 +21,4 @@ private:
     std::map<std::string, LvglImage*> emoji_collection_;
 };
 
-class Twemoji32 : public EmojiCollection {
-public:
-    Twemoji32();
-};
-
-class Twemoji64 : public EmojiCollection {
-public:
-    Twemoji64();
-};
-
 #endif

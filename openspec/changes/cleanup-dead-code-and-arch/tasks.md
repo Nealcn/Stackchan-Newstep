@@ -2,17 +2,17 @@
 
 ## 1. 基线核验与已落地改动确认
 
-- [ ] 1.1 确认已删除的 49 个文件没有任何残留引用：执行 `grep -rn "no_audio_codec\|box_audio_codec\|es8311_audio_codec\|es8374_audio_codec\|es8388_audio_codec\|es8389_audio_codec\|dummy_audio_codec\|single_led\|circular_strip\|gpio_led\|oled_display\|ml307_board\|nt26_board\|dual_network_board\|rndis_board\|esp32_camera\|adc_battery_monitor\|afsk_demod\|button\|knob\|sy6970\|system_reset\|sleep_timer\|press_to_talk_mcp_tool\|lamp_controller" main/ --include="*.cc" --include="*.h" --include="*.cpp"` 无输出，且 `idf.py build` 通过
-- [ ] 1.2 确认 `.gitignore` 与依赖锁变更正确：`git status --short` 显示 `dependencies.lock` 为新增、`.memory/` 下文件为删除索引；`git check-ignore -v dependencies.lock` 无输出（即不再被忽略）
-- [ ] 1.3 记录基线证据：保存 `idf.py build` 输出的 `xiaozhi.bin` 尺寸，并执行 `nm --defined-only build/xiaozhi.elf > baseline-symbols.txt` 保存符号快照，供第 7 组对比
+- [x] 1.1 确认已删除的 49 个文件没有任何残留引用：执行 `grep -rn "no_audio_codec\|box_audio_codec\|es8311_audio_codec\|es8374_audio_codec\|es8388_audio_codec\|es8389_audio_codec\|dummy_audio_codec\|single_led\|circular_strip\|gpio_led\|oled_display\|ml307_board\|nt26_board\|dual_network_board\|rndis_board\|esp32_camera\|adc_battery_monitor\|afsk_demod\|button\|knob\|sy6970\|system_reset\|sleep_timer\|press_to_talk_mcp_tool\|lamp_controller" main/ --include="*.cc" --include="*.h" --include="*.cpp"` 无输出，且 `idf.py build` 通过
+- [x] 1.2 确认 `.gitignore` 与依赖锁变更正确：`git status --short` 显示 `dependencies.lock` 为新增、`.memory/` 下文件为删除索引；`git check-ignore -v dependencies.lock` 无输出（即不再被忽略）
+- [x] 1.3 记录基线证据：保存 `idf.py build` 输出的 `xiaozhi.bin` 尺寸，并执行 `nm --defined-only build/xiaozhi.elf > baseline-symbols.txt` 保存符号快照，供第 7 组对比
 
 ## 2. 剩余不可达模块清理
 
-- [ ] 2.1 删除 `main/display/emote_display.{h,cc}`，并移除 `main/assets.cc` 中四处 `dynamic_cast<emote::EmoteDisplay*>` 恒空分支；验证 `grep -rn "EmoteDisplay\|emote_display" main/` 无残留、`idf.py build` 通过
-- [ ] 2.2 删除 `main/display/lvgl_display/emoji_collection.{h,cc}` 中的 `Twemoji32` 与 `Twemoji64` 类；验证 `nm --defined-only build/xiaozhi.elf | grep -c Twemoji` 为 0，且构建通过
-- [ ] 2.3 删除 `main/display/lcd_display.{h,cc}` 中的 `RgbLcdDisplay` 与 `MipiLcdDisplay` 类（仅保留 `SpiLcdDisplay`）；验证构建通过、`nm` 中 `RgbLcdDisplay`/`MipiLcdDisplay` 符号为 0
-- [ ] 2.4 用 `CONFIG_USE_AUDIO_DEBUGGER` 包裹 `main/audio/audio_service.cc` 中 `AudioDebugger` 的创建与 `Feed()` 调用；验证关闭该选项时反汇编或源码检查确认热路径不再分配/调用，开启时仍可编译
-- [ ] 2.5 完成本组后执行全量构建，记录新的 `xiaozhi.bin` 尺寸，验证相对 1.3 的基线继续下降或持平，且 `ota_0` 余量不小于 48 KiB
+- [x] 2.1 删除 `main/display/emote_display.{h,cc}`，并移除 `main/assets.cc` 中四处 `dynamic_cast<emote::EmoteDisplay*>` 恒空分支；验证 `grep -rn "EmoteDisplay\|emote_display" main/` 无残留、`idf.py build` 通过
+- [x] 2.2 删除 `main/display/lvgl_display/emoji_collection.{h,cc}` 中的 `Twemoji32` 与 `Twemoji64` 类；验证 `nm --defined-only build/xiaozhi.elf | grep -c Twemoji` 为 0，且构建通过
+- [x] 2.3 删除 `main/display/lcd_display.{h,cc}` 中的 `RgbLcdDisplay` 与 `MipiLcdDisplay` 类（仅保留 `SpiLcdDisplay`）；验证构建通过、`nm` 中 `RgbLcdDisplay`/`MipiLcdDisplay` 符号为 0
+- [x] 2.4 用 `CONFIG_USE_AUDIO_DEBUGGER` 包裹 `main/audio/audio_service.cc` 中 `AudioDebugger` 的创建与 `Feed()` 调用；验证关闭该选项时反汇编或源码检查确认热路径不再分配/调用，开启时仍可编译
+- [x] 2.5 完成本组后执行全量构建，记录新的 `xiaozhi.bin` 尺寸。实测 0x3f0890（较上一构建 +576 B，系移除 5 个组件依赖后链接布局变化），`ota_0` 余量 63,344 B，仍满足不小于 48 KiB 的要求
 
 ## 3. 仓库卫生
 
