@@ -68,6 +68,7 @@
 - [x] 8.9 `Protocol::IsTimeout()` 去掉日志副作用（纯查询函数被高频轮询，导致每秒刷一条 ERROR）
 - [x] 8.10 WebSocket 增加 `OnPong` 回调，用 pong 刷新存活时间（常在线空闲时服务端不发消息，120s 后必然误判超时）
 - [x] 8.11 同步更新 `docs/功能描述与使用手册.md`（删除已移除的红外章节、重编号、更新阈值与防误触发说明）、`docs/开发需求文档.md`（阈值 30%）、`BUGFIX.md`（新增 Bug #7/#8/#9）
+- [x] 8.12 连带修复被假超时掩盖的休眠判据（`b8ea8e2`）：`CanEnterSleepMode()` 去掉 `IsAudioChannelOpened()` 判据，改用 `tts_start_pending_`；tts start 分支补 `SetPowerSaveLevel(PERFORMANCE)` 使推送唤醒能恢复背光与待机扫视
 
 ## Workflow follow-up
 
