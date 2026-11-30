@@ -571,6 +571,11 @@ public:
 
     bool HudMode() const { return hud_mode_requested_ || avatar_.HudMode(); }
 
+#ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+    // 把画布转储为 ASCII，便于无摄像头验证
+    void DumpAvatarAscii() { avatar_.DumpAscii(); }
+#endif
+
     // 请求的呈现方式（来自 NVS / MCP），画布就绪后生效
     bool hud_mode_requested_ = false;
 
@@ -2355,6 +2360,27 @@ public:
         if (mem_timer != nullptr) {
             esp_timer_start_periodic(mem_timer, 30 * 1000 * 1000);
         }
+
+        // 调试：HUD 模式下周期转储画布为 ASCII（由 Kconfig 门控，默认关闭）
+#ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+        esp_timer_create_args_t dump_args = {};
+        dump_args.callback = [](void* arg) {
+            auto* self = static_cast<M5StackCoreS3Board*>(arg);
+            auto* ad = static_cast<M5StackAvatarDisplay*>(self->display_);
+            if (ad != nullptr && ad->HudMode()) {
+                ad->DumpAvatarAscii();
+            }
+        };
+        dump_args.arg = this;
+        dump_args.dispatch_method = ESP_TIMER_TASK;
+        dump_args.name = "hud_dump";
+        dump_args.skip_unhandled_events = true;
+        esp_timer_handle_t dump_timer = nullptr;
+        esp_timer_create(&dump_args, &dump_timer);
+        if (dump_timer != nullptr) {
+            esp_timer_start_periodic(dump_timer, 5 * 1000 * 1000);
+        }
+#endif
 
         esp_timer_create_args_t batt_args = {};
         batt_args.callback = [](void* arg) {

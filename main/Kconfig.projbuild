@@ -340,6 +340,16 @@ config STACKCHAN_I2C_DETECT
         boot delay if the bus is stuck. Leave disabled for normal operation
         and enable it only when diagnosing an I2C device.
 
+config STACKCHAN_DEBUG_ASCII_DUMP
+    bool "Dump avatar canvas as ASCII over serial (debug)"
+    default n
+    help
+        Periodically print the avatar canvas as a coarse ASCII luminance
+        grid to the serial console. Useful to verify what is actually being
+        drawn when no camera is available to look at the screen. Each dump
+        prints ~30 lines every 5 seconds, so it is noisy by design; enable
+        it only while developing the renderer.
+
 menu "Camera Configuration"
     depends on !IDF_TARGET_ESP32
 

@@ -92,6 +92,33 @@ public:
     }
     void StopSpeaking() { speaking_until_ms_ = 0; }
 
+    // 调试用：把画布按亮度栅格化成 ASCII 输出到串口，
+    // 用于在没有摄像头的情况下确认画面内容。由 CONFIG_STACKCHAN_DEBUG_ASCII_DUMP 门控。
+#ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+    void DumpAscii() {
+        if (!buf_ || !canvas_) return;
+        static const char kRamp[] = " .:-=+*#%@";
+        const int step_x = 5, step_y = 8;
+        char line[128];
+        for (int y = 0; y < h_; y += step_y) {
+            int n = 0;
+            for (int x = 0; x < w_ && n < 120; x += step_x) {
+                size_t off = ((size_t)y * w_ + x) * 2;
+                uint16_t p = (uint16_t)(buf_[off] | (buf_[off + 1] << 8));
+                int r = (p >> 11) & 0x1F;
+                int g = (p >> 5) & 0x3F;
+                int b = p & 0x1F;
+                int lum = (r * 2 + g * 3 + b) / 6;   // 0..31
+                int idx = lum * 9 / 32;
+                if (idx > 9) idx = 9;
+                line[n++] = kRamp[idx];
+            }
+            line[n] = '\0';
+            ESP_LOGI(TAG, "|%s|", line);
+        }
+    }
+#endif  // CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+
 private:
     static void TimerCb(lv_timer_t* t) {
         static_cast<LvglAvatar*>(lv_timer_get_user_data(t))->OnTick();
