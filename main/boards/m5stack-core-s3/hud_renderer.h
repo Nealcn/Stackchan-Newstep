@@ -6,14 +6,16 @@
 #include <atomic>
 #include <cstdint>
 
+#include "output_envelope.h"   // 音频层与显示层共享的包络通道
+
 namespace stackchan_hud {
 
-// 语音包络的跨线程通道。
+// 语音包络的跨线程通道（实现在音频层，两侧共用同一个原子变量）。
 //
 // 硬约束：音频任务只允许向这里写一个浮点数；显示线程只允许读。
 // 任何一侧都不得借此访问画布或调用绘制接口 —— LVGL 非线程安全，
 // 违反即表现为 Guru Meditation。
-std::atomic<float>& EnvelopeRef();
+inline std::atomic<float>& EnvelopeRef() { return stackchan::OutputEnvelope(); }
 
 // 环形 HUD 渲染器：静态刻度环 + 导引环 + 8 段进度弧 + 中心辉光点阵。
 //

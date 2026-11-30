@@ -52,11 +52,6 @@ static int8_t s_glow5[25];
 static int8_t s_glow7[49];
 static int8_t s_glow9[81];
 
-std::atomic<float>& EnvelopeRef() {
-    static std::atomic<float> env{0.0f};
-    return env;
-}
-
 int HudRenderer::ISqrt(int v) {
     if (v <= 0) return 0;
     int x = 0;

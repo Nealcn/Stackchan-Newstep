@@ -1,5 +1,7 @@
 #include "audio_service.h"
+#include "output_envelope.h"
 #include <esp_log.h>
+#include <cmath>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)        \
@@ -304,6 +306,19 @@ void AudioService::AudioOutputTask() {
             esp_timer_stop(audio_power_timer_);
             esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
             codec_->EnableOutput(true);
+        }
+
+        // 语音包络：给 HUD 渲染层用。这里只算一个 RMS 并写入原子变量，
+        // 不调用任何界面接口、不接触画布（LVGL 非线程安全）。
+        // 960 样本量级的乘加，相对音频编解码可忽略。
+        {
+            int64_t acc = 0;
+            for (int16_t v : task->pcm) acc += (int32_t)v * v;
+            float rms = task->pcm.empty()
+                            ? 0.0f
+                            : sqrtf((float)acc / (float)task->pcm.size()) / 32768.0f;
+            if (rms > 1.0f) rms = 1.0f;
+            stackchan::OutputEnvelope().store(rms, std::memory_order_relaxed);
         }
 
         codec_->OutputData(task->pcm);
