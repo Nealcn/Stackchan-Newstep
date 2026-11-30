@@ -171,6 +171,29 @@ void HudRenderer::RenderStaticRing() {
         }
     }
 
+    // 弧的"轨道"：8 段的未填充部分也要可见，否则安静时看起来只有一圈刻度。
+    // 轨道画进静态层，每帧由脏区恢复带回来，不需要重复绘制。
+    {
+        const float seg_span = 360.0f / kArcSegments;
+        const float gap_deg = 6.0f;
+        lv_color_t track = lv_color_make(0x1E, 0x28, 0x34);
+        for (int s = 0; s < kArcSegments; s++) {
+            lv_draw_arc_dsc_t d;
+            lv_draw_arc_dsc_init(&d);
+            d.color = track;
+            d.opa = LV_OPA_COVER;
+            d.width = kRArcHalf * 2;
+            d.center.x = cx_;
+            d.center.y = cy_;
+            d.radius = kRArc;
+            // 与动态弧同一角度约定：12 点方向起，顺时针，段间留缺口
+            d.start_angle = (int16_t)(-90.0f + s * seg_span + gap_deg * 0.5f);
+            d.end_angle = (int16_t)(-90.0f + (s + 1) * seg_span - gap_deg * 0.5f);
+            d.rounded = 1;
+            lv_draw_arc(&layer, &d);
+        }
+    }
+
     lv_canvas_finish_layer(canvas_, &layer);
 
     // 3) 回收画布缓冲里的静态层内容
@@ -181,9 +204,9 @@ void HudRenderer::BlitStaticAndClearDirty() {
     if (static_ == nullptr || canvas_buf_ == nullptr) return;
 
     // 动态图元只出现在内圆（点阵）与弧带（进度弧）内。
-    // 静态层在这两块区域本来就是纯黑（刻度带在最外圈 r>=102），
-    // 因此无需整屏从静态层搬运（150KB memcpy 约 18ms，超出帧预算），
-    // 只需把这两块脏区清黑即可。
+    // 内圆在静态层是纯黑，直接涂黑即可；
+    // 弧带在静态层有"轨道"，必须从静态层恢复而不是涂黑，
+    // 否则每帧都会把轨道擦掉。
     const size_t row_bytes = (size_t)w_ * 2;
     const int r_in_arc = kRArc - kRArcHalf;   // 80
     const int r_out_arc = kRArc + kRArcHalf;  // 94
@@ -193,8 +216,9 @@ void HudRenderer::BlitStaticAndClearDirty() {
         if (dy < -r_out_arc || dy > r_out_arc) continue;  // 该行完全不在脏区
 
         uint8_t* dst = canvas_buf_ + (size_t)y * row_bytes;
+        const uint8_t* src = static_ + (size_t)y * row_bytes;
 
-        // 脏区一：内圆（点阵区）
+        // 脏区一：内圆（点阵区）—— 静态层此处为黑
         if (dy >= -kRInner && dy <= kRInner) {
             int dx = ISqrt(kRInner * kRInner - dy * dy);
             int x0 = cx_ - dx;
@@ -206,7 +230,7 @@ void HudRenderer::BlitStaticAndClearDirty() {
             }
         }
 
-        // 脏区二：弧带（外圆减内圆）
+        // 脏区二：弧带（外圆减内圆）—— 从静态层恢复，带回轨道
         {
             int dx_out = ISqrt(r_out_arc * r_out_arc - dy * dy);
             int dx_in = 0;
@@ -218,13 +242,17 @@ void HudRenderer::BlitStaticAndClearDirty() {
             int lx1 = cx_ - dx_in;
             if (lx0 < 0) lx0 = 0;
             if (lx1 > w_ - 1) lx1 = w_ - 1;
-            if (lx1 >= lx0) memset(dst + (size_t)lx0 * 2, 0, (size_t)(lx1 - lx0 + 1) * 2);
+            if (lx1 >= lx0) {
+                memcpy(dst + (size_t)lx0 * 2, src + (size_t)lx0 * 2, (size_t)(lx1 - lx0 + 1) * 2);
+            }
             // 右段
             int rx0 = cx_ + dx_in;
             int rx1 = cx_ + dx_out;
             if (rx0 < 0) rx0 = 0;
             if (rx1 > w_ - 1) rx1 = w_ - 1;
-            if (rx1 >= rx0) memset(dst + (size_t)rx0 * 2, 0, (size_t)(rx1 - rx0 + 1) * 2);
+            if (rx1 >= rx0) {
+                memcpy(dst + (size_t)rx0 * 2, src + (size_t)rx0 * 2, (size_t)(rx1 - rx0 + 1) * 2);
+            }
         }
     }
 }
@@ -247,8 +275,9 @@ void HudRenderer::DrawDots(float env) {
     float rot = (float)(tick_ % 1030) * 0.35f;
     // 包络越大点越靠外、越亮。外扩上限必须留在内圆以内，
     // 否则点阵会侵入弧带，与进度弧叠在一起糊成一片。
+    // 基准亮度不能太低：0.25 时在实机屏幕上几乎看不见，实测后提到 0.45。
     float spread = 1.0f + env * 0.12f;
-    float bright = 0.25f + env * 0.75f;
+    float bright = 0.45f + env * 0.55f;
 
     // 贴片档位：包络越大用越大的核
     int level = (env < 0.30f) ? 0 : ((env < 0.60f) ? 1 : 2);

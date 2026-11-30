@@ -317,8 +317,13 @@ void AudioService::AudioOutputTask() {
             float rms = task->pcm.empty()
                             ? 0.0f
                             : sqrtf((float)acc / (float)task->pcm.size()) / 32768.0f;
-            if (rms > 1.0f) rms = 1.0f;
-            stackchan::OutputEnvelope().store(rms, std::memory_order_relaxed);
+            // 感知映射：语音的短时 RMS 通常只有满量程的 0.02~0.20，
+            // 直接线性映射会让包络长期贴地（实测峰值仅 0.17），
+            // 视觉上表现为"弧几乎不动"。开方压缩把小信号抬起来，再乘增益。
+            float env = sqrtf(rms);
+            env *= 1.8f;
+            if (env > 1.0f) env = 1.0f;
+            stackchan::OutputEnvelope().store(env, std::memory_order_relaxed);
         }
 
         codec_->OutputData(task->pcm);
