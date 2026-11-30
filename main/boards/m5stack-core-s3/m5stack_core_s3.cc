@@ -2243,6 +2243,25 @@ public:
         esp_timer_create(&status_args, &status_timer);
         esp_timer_start_once(status_timer, 5000000);
 
+        // 内存基线采样（30s 周期）：HUD 渲染层引入前的 PSRAM/内部 RAM 曲线，
+        // 用于事后判断新增渲染是否带来内存泄漏。
+        esp_timer_create_args_t mem_args = {};
+        mem_args.callback = [](void* arg) {
+            (void)arg;
+            ESP_LOGI(TAG, "heap int=%u psram=%u min=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+        };
+        mem_args.dispatch_method = ESP_TIMER_TASK;
+        mem_args.name = "mem_baseline";
+        mem_args.skip_unhandled_events = true;
+        esp_timer_handle_t mem_timer = nullptr;
+        esp_timer_create(&mem_args, &mem_timer);
+        if (mem_timer != nullptr) {
+            esp_timer_start_periodic(mem_timer, 30 * 1000 * 1000);
+        }
+
         esp_timer_create_args_t batt_args = {};
         batt_args.callback = [](void* arg) {
             auto* self = static_cast<M5StackCoreS3Board*>(arg);
