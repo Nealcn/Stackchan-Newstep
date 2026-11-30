@@ -7,6 +7,8 @@
 #include <cmath>
 #include <algorithm>
 
+#include "hud_renderer.h"
+
 namespace shizhou_avatar {
 
 enum class Expression {
@@ -65,6 +67,23 @@ public:
     }
 
     bool IsReady() const { return canvas_ != nullptr; }
+
+    // HUD 渲染层复用本类已分配的那块画布与缓冲，不另开全屏画布
+    lv_obj_t* Canvas() const { return canvas_; }
+    uint8_t* CanvasBuf() const { return buf_; }
+
+    // 切换到环形 HUD。返回 false 表示 HUD 初始化失败（静态层分配不成功），
+    // 此时保留表情脸，不崩溃也不重试。
+    bool EnableHud() {
+        if (!canvas_ || !buf_) return false;
+        if (hud_.Ready()) { hud_mode_ = true; return true; }
+        if (!hud_.Init(canvas_, buf_, w_, h_)) return false;
+        hud_mode_ = true;
+        return true;
+    }
+
+    void DisableHud() { hud_mode_ = false; }
+    bool HudMode() const { return hud_mode_; }
 
     void SetExpression(Expression e) { expression_ = e; }
     void SetOverlay(const Overlay& o) { overlay_ = o; }
@@ -186,6 +205,13 @@ private:
 
     void Draw() {
         if (!canvas_) return;
+
+        // HUD 模式：整帧交给环形 HUD 渲染器（它复用同一块画布）
+        if (hud_mode_ && hud_.Ready()) {
+            hud_.Tick(stackchan_hud::EnvelopeRef().load(std::memory_order_relaxed));
+            return;
+        }
+
         const lv_color_t bg = lv_color_make(0x00, 0x00, 0x00);
         const lv_color_t fg = lv_color_make(0xFF, 0xFF, 0xFF);
 
@@ -678,6 +704,10 @@ private:
     uint8_t* buf_ = nullptr;
     lv_timer_t* timer_ = nullptr;
     int w_ = 320, h_ = 240;
+
+    // 环形 HUD（与表情脸共用同一块画布）
+    stackchan_hud::HudRenderer hud_;
+    bool hud_mode_ = false;
 
     Expression expression_ = Expression::Neutral;
     Overlay overlay_;

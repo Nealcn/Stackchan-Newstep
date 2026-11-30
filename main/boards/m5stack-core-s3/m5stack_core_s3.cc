@@ -553,6 +553,30 @@ public:
         }
     }
 
+    // 切换表情呈现方式：false=程序化表情脸，true=环形 HUD
+    // 返回 false 表示 HUD 初始化失败（静态层分配不成功），此时保留表情脸
+    bool SetHudMode(bool on) {
+        DisplayLockGuard lock(this);
+        if (!on) {
+            avatar_.DisableHud();
+            return true;
+        }
+        if (!avatar_.EnableHud()) {
+            ESP_LOGE(TAG, "HUD init failed, keep face mode");
+            return false;
+        }
+        ESP_LOGI(TAG, "HUD mode ON");
+        return true;
+    }
+
+    bool HudMode() const { return hud_mode_requested_ || avatar_.HudMode(); }
+
+    // 请求的呈现方式（来自 NVS / MCP），画布就绪后生效
+    bool hud_mode_requested_ = false;
+
+    // 记录请求；真正的接管在画布就绪时（TryInitAvatar）完成
+    void RequestHudMode(bool on) { hud_mode_requested_ = on; }
+
     void SetEmotion(const char* emotion) override {
         SpiLcdDisplay::SetEmotion(emotion);
         // 头部动作与情绪灯不再受 avatar 就绪状态影响: avatar 首帧需 153KB PSRAM,
@@ -696,6 +720,15 @@ private:
 
         bool ok = avatar_.Init(screen, canvas_w_, canvas_h_);
         if (!ok) return;
+
+        // 画布就绪后按持久化的呈现方式接管：hud 模式启用环形 HUD，face 模式保持表情脸
+        if (hud_mode_requested_) {
+            if (avatar_.EnableHud()) {
+                ESP_LOGI(TAG, "HUD mode enabled from NVS");
+            } else {
+                ESP_LOGE(TAG, "HUD init failed, fallback to face mode");
+            }
+        }
 
         lv_obj_set_style_bg_opa(container_, LV_OPA_TRANSP, 0);
         if (content_) lv_obj_set_style_bg_opa(content_, LV_OPA_TRANSP, 0);
@@ -1394,6 +1427,63 @@ private:
                 led_manual_ = false;
                 ESP_LOGI(TAG, "MCP LED auto mode");
                 return true;
+            });
+    }
+
+    // 读取持久化的呈现方式。画布尚未就绪，这里只记录请求，
+    // 实际接管在 TryInitAvatar() 里做。
+    void LoadFaceMode() {
+        Settings s("display", false);
+        std::string mode = s.GetString("face_mode", "face");
+        face_mode_hud_ = (mode == "hud");
+        ESP_LOGI(TAG, "face mode: %s", face_mode_hud_ ? "hud" : "face");
+    }
+
+    // 板级持有的呈现方式（face / hud）
+    bool face_mode_hud_ = false;
+
+    // ---- 呈现方式（表情脸 / 环形 HUD）MCP 工具（LLM 可见，走普通 AddTool）----
+    void RegisterFaceModeMcpTools() {
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool("self.screen.set_face_mode",
+            "Switch the avatar rendering between the classic facial expression "
+            "renderer ('face') and the ring-shaped HUD renderer ('hud'). "
+            "The HUD shows a static tick ring, a guide ring, 8 progress arc "
+            "segments and a centre glow dot matrix that reacts to speech volume. "
+            "Use 'face' for the default look; use 'hud' for a dashboard-style "
+            "display while the device is talking.",
+            PropertyList({Property("mode", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string mode = props["mode"].value<std::string>();
+                if (mode != "face" && mode != "hud") {
+                    return std::string("mode 必须是 face 或 hud");
+                }
+                bool want_hud = (mode == "hud");
+                // 持久化，重启后保持
+                {
+                    Settings s("display", true);
+                    s.SetString("face_mode", mode);
+                }
+                face_mode_hud_ = want_hud;
+                auto* avatar_display = static_cast<M5StackAvatarDisplay*>(display_);
+                avatar_display->RequestHudMode(want_hud);
+                if (want_hud) {
+                    if (!avatar_display->SetHudMode(true)) {
+                        return std::string("HUD 初始化失败（内存不足），已保留表情脸");
+                    }
+                } else {
+                    avatar_display->SetHudMode(false);
+                    ESP_LOGI(TAG, "face mode");
+                }
+                return std::string("已切换到 ") + mode + " 模式";
+            });
+
+        mcp.AddTool("self.screen.get_face_mode",
+            "Get the current avatar rendering mode ('face' or 'hud').",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                return std::string(face_mode_hud_ ? "hud" : "face");
             });
     }
 
@@ -2156,6 +2246,8 @@ public:
         LoadBehaviorCfg();           // 最早加载：NVS 已就绪，交互任务尚未创建
         InitializeI2c();
         RegisterBehaviorMcpTools();  // 无条件注册，独立于 py32_found_
+        RegisterFaceModeMcpTools();  // 呈现方式切换工具
+        LoadFaceMode();              // 读取持久化的呈现方式（face / hud）
         InitializeAxp2101();
         InitializeAw9523();
         InitializePowerSaveTimer();  // 移到 Axp2101 之后，确保 pmic_ 已就绪
@@ -2176,6 +2268,8 @@ public:
         InitializeCamera();
         InitializeSdCard();
         auto* avatar_display = static_cast<M5StackAvatarDisplay*>(display_);
+        // 把持久化的呈现方式交给显示类，画布就绪后由它接管
+        avatar_display->RequestHudMode(face_mode_hud_);
         if (servo_ok_) {
             avatar_display->SetServo(&servo_);
         }
