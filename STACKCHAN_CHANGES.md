@@ -4,6 +4,32 @@
 
 ---
 
+## [2026-12-01] HUD 纯净模式、省电冻结与摸头本地化（hud-clean-screen）
+
+- **HUD 模式隐藏文字**：`LcdDisplay::SetHudCleanMode(bool)` 隐藏 `status_bar_`
+  （常驻状态 + 临时通知）与底部聊天字幕，保留顶栏图标；退出时恢复进入前的字幕设置。
+  必须隐藏容器而非逐个子标签：`SetStatus` / `ShowNotification` 每次都会重新显示子标签。
+  `SetActiveLocked` 增加守卫，防止状态变化时把 `status_bar_` 重新显示出来。
+- **省电冻结**：`M5StackAvatarDisplay::SetPowerSaveMode` 维护 `power_save_`，
+  HUD 模式下暂停 `LvglAvatar` 的帧刷新；`HudRenderer::SetPaused` 在恢复时补偿暂停时长，
+  弧与点阵从原相位继续。`face` 模式行为不变。
+- **摸头本地化（仅 HUD）**：SI12T 与 FT6336 两处摸头在 HUD 下不再 `SendUserMessage`，
+  保留 `OnPetted()`（歪头 + 情绪灯；爱心表情被 HUD 覆盖不可见）。
+  `pet_triggered_`、冷却与手势状态机不变，滑动/单击/双击照常。
+- **统一入口**：`ApplyHudCleanMode()` 覆盖 `SetHudMode`、开机 `TryInitAvatar`、
+  `SetPowerSaveMode` 三个入口；判定用 `avatar_.HudMode()`（实际渲染状态，不看请求态）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 / 烧录 | 通过，启动无 panic |
+| 开机 NVS=hud | 日志 `HUD clean mode: 1`，HUD 帧耗时 ~9.8 ms |
+| 省电进入 | `Enabling power save mode` 之后 Hud 帧计数停止（画面冻结），背光 50% |
+| 文字隐藏 / 唤醒恢复 / 摸头 / 手势回归 | 待实机目视与触摸复核 |
+
+---
+
 ## [2026-12-01] 环形 HUD 按 hud2 规格重做（阶段 3 修正）
 
 参照外部规格 `hud2-spec.md` 重写视觉层（几何、分层、调色板、节奏全部按文档数值）：

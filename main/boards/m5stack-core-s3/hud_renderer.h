@@ -42,6 +42,10 @@ public:
     // 只允许在显示线程（LVGL 定时器回调）内调用。
     void Tick(float env);
 
+    // 暂停/恢复动画时间轴（省电时用）。暂停期间由调用方跳过 Tick；
+    // 恢复时把暂停时长从动画时间里扣掉，使弧与点阵从暂停前的相位继续。
+    void SetPaused(bool paused);
+
 #ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
     // 调试：统计弧带内亮像素的角度分布（36 个 10 度分箱），
     // 用于核对进度弧的起点、方向与填充比例。只读画布，不改内容。
@@ -81,6 +85,7 @@ private:
     float env_ = 0.0f;
     uint32_t tick_ = 0;      // 帧计数（转储节流用）
     int64_t start_us_ = 0;   // 首帧时间戳，用于计算 t（秒）
+    int64_t paused_us_ = 0;  // 暂停时刻（0 = 未暂停），恢复时补偿进 start_us_
 };
 
 }  // namespace stackchan_hud

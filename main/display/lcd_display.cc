@@ -681,7 +681,7 @@ void LcdDisplay::SetTheme(Theme* theme) {
 void LcdDisplay::SetHideSubtitle(bool hide) {
     DisplayLockGuard lock(this);
     hide_subtitle_ = hide;
-    
+
     // Immediately update UI visibility based on the setting
     if (bottom_bar_ != nullptr) {
         if (hide) {
@@ -692,6 +692,46 @@ void LcdDisplay::SetHideSubtitle(bool hide) {
             if (text != nullptr && text[0] != '\0') {
                 lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
             }
+        }
+    }
+}
+
+void LcdDisplay::SetHudCleanMode(bool on) {
+    DisplayLockGuard lock(this);
+    SetHudCleanModeLocked(on);
+}
+
+void LcdDisplay::SetHudCleanModeLocked(bool on) {
+    if (on == hud_clean_mode_) return;
+    hud_clean_mode_ = on;
+    ESP_LOGI(TAG, "HUD clean mode: %d", on ? 1 : 0);
+
+    if (on) {
+        saved_hide_subtitle_ = hide_subtitle_;
+        hide_subtitle_ = true;
+        // 必须隐藏 status_bar_ 容器而不是逐个子标签：SetStatus / ShowNotification
+        // 每次都会 remove_flag 重新显示子标签，逐个隐藏会被随时推翻。
+        if (status_bar_ != nullptr) {
+            lv_obj_add_flag(status_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (bottom_bar_ != nullptr) {
+            lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    hide_subtitle_ = saved_hide_subtitle_;
+    if (status_bar_ != nullptr) {
+        lv_obj_remove_flag(status_bar_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (bottom_bar_ != nullptr) {
+        const char* text = (chat_message_label_ != nullptr)
+                               ? lv_label_get_text(chat_message_label_)
+                               : nullptr;
+        if (!hide_subtitle_ && text != nullptr && text[0] != '\0') {
+            lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
         }
     }
 }

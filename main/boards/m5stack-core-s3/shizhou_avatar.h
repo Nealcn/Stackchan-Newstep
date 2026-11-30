@@ -85,6 +85,15 @@ public:
     void DisableHud() { hud_mode_ = false; }
     bool HudMode() const { return hud_mode_; }
 
+    // 暂停/恢复整帧刷新（省电时用）。暂停期间 OnTick 直接返回、不重绘；
+    // HUD 会把暂停时长从动画时间轴里扣掉，恢复后从原相位继续。
+    void SetPaused(bool paused) {
+        if (paused == paused_) return;
+        paused_ = paused;
+        hud_.SetPaused(paused);
+    }
+    bool Paused() const { return paused_; }
+
     void SetExpression(Expression e) { expression_ = e; }
     void SetOverlay(const Overlay& o) { overlay_ = o; }
     void StartSpeaking(uint32_t duration_ms) {
@@ -185,6 +194,7 @@ private:
     }
 
     void OnTick() {
+        if (paused_) return;  // 省电暂停：不重绘，画面保持最后一帧
         tick_count_++;
         uint32_t now = lv_tick_get();
 
@@ -739,6 +749,7 @@ private:
     // 环形 HUD（与表情脸共用同一块画布）
     stackchan_hud::HudRenderer hud_;
     bool hud_mode_ = false;
+    bool paused_ = false;  // 省电暂停：OnTick 不重绘
 #ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
     uint32_t dump_tick_ = 0;
 #endif

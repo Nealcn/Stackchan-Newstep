@@ -36,10 +36,15 @@ protected:
     esp_timer_handle_t subtitle_timer_ = nullptr;  // 字幕自动消失定时器（停止更新 8s 后清空）
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
+    bool hud_clean_mode_ = false;       // HUD 纯净模式：隐藏状态文字与聊天字幕（保留顶栏图标）
+    bool saved_hide_subtitle_ = false;  // 进入纯净模式前的字幕设置，退出时恢复
 
     void InitializeLcdThemes();
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
+
+    // HUD 纯净模式的实际实现；调用方必须已持有显示锁
+    void SetHudCleanModeLocked(bool on);
 
 protected:
     // Add protected constructor
@@ -57,6 +62,10 @@ public:
     
     // Set whether to hide chat messages/subtitles
     void SetHideSubtitle(bool hide);
+
+    // HUD 纯净模式：隐藏顶部状态文字层（常驻状态 + 临时通知）与底部聊天字幕，
+    // 保留顶栏图标；退出时恢复进入前的字幕设置。
+    void SetHudCleanMode(bool on);
 };
 
 // SPI LCD display

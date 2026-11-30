@@ -667,6 +667,19 @@ void HudRenderer::DebugArcProfile() {
 // 每帧
 // ---------------------------------------------------------------------------
 
+void HudRenderer::SetPaused(bool paused) {
+    if (paused) {
+        if (paused_us_ == 0) paused_us_ = esp_timer_get_time();
+        return;
+    }
+    if (paused_us_ != 0) {
+        // 暂停期间没有 Tick，动画时间 t 不能把这段算进去，否则唤醒瞬间
+        // 弧与点会跳到"时间已经过去"的位置。把暂停时长加进起点即可。
+        if (start_us_ != 0) start_us_ += esp_timer_get_time() - paused_us_;
+        paused_us_ = 0;
+    }
+}
+
 void HudRenderer::Tick(float env) {
     if (!Ready()) return;
 

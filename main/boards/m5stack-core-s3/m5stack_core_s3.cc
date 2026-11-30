@@ -559,6 +559,7 @@ public:
         DisplayLockGuard lock(this);
         if (!on) {
             avatar_.DisableHud();
+            ApplyHudCleanMode();
             return true;
         }
         if (!avatar_.EnableHud()) {
@@ -566,10 +567,31 @@ public:
             return false;
         }
         ESP_LOGI(TAG, "HUD mode ON");
+        ApplyHudCleanMode();
         return true;
     }
 
     bool HudMode() const { return hud_mode_requested_ || avatar_.HudMode(); }
+
+    // 当前是否真的在渲染 HUD。触摸/摸头路径用这个而不是 hud_mode_requested_：
+    // HUD 静态层分配失败退回表情脸时，摸头仍应正常说话。
+    bool HudActive() const { return avatar_.HudMode(); }
+
+    // 按实际渲染方式应用纯净模式与省电暂停。调用方必须已持有显示锁。
+    void ApplyHudCleanMode() {
+        const bool hud = avatar_.HudMode();
+        SetHudCleanModeLocked(hud);
+        avatar_.SetPaused(hud && power_save_);
+    }
+
+    // 省电状态变化：既有行为（清字幕 + sleepy/neutral 表情）照旧，
+    // HUD 模式下额外冻结帧刷新，唤醒后恢复。
+    void SetPowerSaveMode(bool on) override {
+        LvglDisplay::SetPowerSaveMode(on);
+        DisplayLockGuard lock(this);
+        power_save_ = on;
+        ApplyHudCleanMode();
+    }
 
 
     // 请求的呈现方式（来自 NVS / MCP），画布就绪后生效
@@ -672,6 +694,7 @@ private:
     esp_timer_handle_t avatar_init_timer_ = nullptr;
     esp_timer_handle_t idle_timer_ = nullptr;
     bool active_mode_ = false;
+    bool power_save_ = false;  // 省电状态（HUD 下据此冻结帧刷新）
     int canvas_w_ = 320;
     int canvas_h_ = 240;
     static constexpr uint64_t IDLE_TIMEOUT_US = 8 * 1000 * 1000;
@@ -689,7 +712,10 @@ private:
         active_mode_ = active;
         if (active) {
             if (top_bar_)    lv_obj_remove_flag(top_bar_, LV_OBJ_FLAG_HIDDEN);
-            if (status_bar_) lv_obj_remove_flag(status_bar_, LV_OBJ_FLAG_HIDDEN);
+            // HUD 纯净模式下 status_bar_ 必须保持隐藏，否则状态一变就又把文字显出来
+            if (status_bar_ && !hud_clean_mode_) {
+                lv_obj_remove_flag(status_bar_, LV_OBJ_FLAG_HIDDEN);
+            }
             if (face_tracker_) face_tracker_->Resume();
         }
     }
@@ -730,6 +756,8 @@ private:
                 ESP_LOGE(TAG, "HUD init failed, fallback to face mode");
             }
         }
+        // 开机恢复路径绕过了 SetHudMode，纯净模式必须在这里补上
+        ApplyHudCleanMode();
 
         lv_obj_set_style_bg_opa(container_, LV_OPA_TRANSP, 0);
         if (content_) lv_obj_set_style_bg_opa(content_, LV_OPA_TRANSP, 0);
@@ -1366,22 +1394,31 @@ private:
                 if (now - last_touch_time <= cooldown_us) continue;
 
                 // 本地反馈：爱心表情 + 舵机歪头（不等服务器）
-                if (display_) {
-                    static_cast<M5StackAvatarDisplay*>(display_)->OnPetted();
+                auto* avatar_disp = display_
+                                        ? static_cast<M5StackAvatarDisplay*>(display_)
+                                        : nullptr;
+                if (avatar_disp) {
+                    avatar_disp->OnPetted();
                 }
-                static const char* msgs[] = {
-                    "主人摸了摸土豆的头",
-                    "主人揉了揉土豆的头顶",
-                    "主人轻拍土豆的脑袋",
-                    "主人蹭了蹭土豆的额头",
-                    "主人戳了戳土豆的脑门",
-                    "主人抚摸土豆的头发",
-                    "主人理了理土豆的头发",
-                };
-                const char* msg = msgs[esp_random() % 7];
-                ESP_LOGI(TAG, "SI12T touch -> %s (frames=%d cooldown=%ds)",
-                         msg, confirm_frames, beh.touch_cooldown_s);
-                SendUserMessage(msg);
+                // HUD 模式下摸头只做本地反应，不发给服务器，避免触发 LLM 回复
+                if (avatar_disp && avatar_disp->HudActive()) {
+                    ESP_LOGI(TAG, "SI12T touch -> HUD local only (frames=%d cooldown=%ds)",
+                             confirm_frames, beh.touch_cooldown_s);
+                } else {
+                    static const char* msgs[] = {
+                        "主人摸了摸土豆的头",
+                        "主人揉了揉土豆的头顶",
+                        "主人轻拍土豆的脑袋",
+                        "主人蹭了蹭土豆的额头",
+                        "主人戳了戳土豆的脑门",
+                        "主人抚摸土豆的头发",
+                        "主人理了理土豆的头发",
+                    };
+                    const char* msg = msgs[esp_random() % 7];
+                    ESP_LOGI(TAG, "SI12T touch -> %s (frames=%d cooldown=%ds)",
+                             msg, confirm_frames, beh.touch_cooldown_s);
+                    SendUserMessage(msg);
+                }
                 last_touch_time = now;
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
                 break;
@@ -2087,10 +2124,20 @@ private:
                 int64_t held = now - touch_start_time_;
                 if (held >= PET_TOUCH_MS && touch_total_move_ >= PET_MOVE_THRESHOLD_PX) {
                     pet_triggered_ = true;
-                    ESP_LOGI(TAG, "FT6336 pet: held=%lldms move=%d",
-                             (long long)held, touch_total_move_);
-                    static_cast<M5StackAvatarDisplay*>(display_)->OnPetted();
-                    SendUserMessage("主人摸了摸土豆的头");
+                    auto* avatar_disp = display_
+                                            ? static_cast<M5StackAvatarDisplay*>(display_)
+                                            : nullptr;
+                    ESP_LOGI(TAG, "FT6336 pet: held=%lldms move=%d hud=%d",
+                             (long long)held, touch_total_move_,
+                             (avatar_disp && avatar_disp->HudActive()) ? 1 : 0);
+                    if (avatar_disp) {
+                        avatar_disp->OnPetted();
+                    }
+                    // HUD 模式下摸头只做本地反应；pet_triggered_ 照旧消费本次触摸，
+                    // 手势状态机（滑动/单击/双击）不受影响
+                    if (!(avatar_disp && avatar_disp->HudActive())) {
+                        SendUserMessage("主人摸了摸土豆的头");
+                    }
                 }
             }
         }
