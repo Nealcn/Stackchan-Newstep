@@ -417,6 +417,16 @@ void HudRenderer::Tick(float env) {
     DrawArcs(env_);
     DrawDots(env_);
 
+    // 关键：这些图元是直接写进画布缓冲的，LVGL 并不知道内容变了。
+    // 必须主动失效一次，否则屏幕永远停在初始化时渲染的那一帧
+    // （表现为只看得见静态刻度环，弧与点阵完全不出现）。
+    // 只失效动态区所在的方形，避免整屏重推。
+    {
+        const int r = kRArc + kRArcHalf;
+        lv_area_t inv = { cx_ - r, cy_ - r, cx_ + r, cy_ + r };
+        lv_obj_invalidate_area(canvas_, &inv);
+    }
+
     int64_t cost_us = esp_timer_get_time() - t0;
     // 每 20 帧（1 秒）输出一次耗时，避免刷屏
     if (tick_ % 20 == 0) {
