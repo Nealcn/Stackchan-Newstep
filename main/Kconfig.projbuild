@@ -350,6 +350,26 @@ config STACKCHAN_DEBUG_ASCII_DUMP
         prints ~30 lines every 5 seconds, so it is noisy by design; enable
         it only while developing the renderer.
 
+config STACKCHAN_DEBUG_FRAME_DUMP
+    bool "Dump avatar canvas as a binary frame over serial (debug)"
+    default n
+    help
+        Periodically send the avatar canvas as a downscaled RGB565 frame
+        over the serial console, so the picture can be reconstructed and
+        inspected on a PC. Unlike the ASCII dump this preserves colour and
+        is fine-grained enough to judge arcs and the dot matrix.
+
+        The payload is 4x downsampled to 80x60 and base64 encoded, because
+        newlib is configured for CRLF line endings and would otherwise
+        rewrite every 0x0A byte in the binary stream. Chunk format:
+        "H3" | seq(2 hex) | total(2 hex) | n(4 hex) | base64(n bytes) |
+        xor(2 hex). Concatenating the decoded chunks by seq gives
+        u16 canvas_w | u16 canvas_h | u16 dump_w | u16 dump_h | RGB565.
+
+        The dump runs in the display thread and blocks it for about a
+        second at the default console baud, so enable it only for one-off
+        visual checks.
+
 menu "Camera Configuration"
     depends on !IDF_TARGET_ESP32
 

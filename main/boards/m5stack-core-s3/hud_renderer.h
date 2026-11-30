@@ -17,10 +17,15 @@ namespace stackchan_hud {
 // 违反即表现为 Guru Meditation。
 inline std::atomic<float>& EnvelopeRef() { return stackchan::OutputEnvelope(); }
 
-// 环形 HUD 渲染器：静态刻度环 + 导引环 + 8 段进度弧 + 中心辉光点阵。
+// 环形 HUD 渲染器（hud2 规格）：
+//   静态层  4 条导引环 + 180 根外刻度 + 120 根内刻度 + 8 段弧槽
+//   动态层  8 段彩色进度弧（自行呼吸）+ 78 点高斯辉光点阵 + 音节涟漪
 //
 // 资源归属：复用表情渲染器已分配的那块全屏画布与其缓冲，HUD 只额外
 // 持有自己的静态层缓冲。因此不存在第二块全屏画布。
+//
+// 静态层开机绘制一次后不再重画；每帧只把"脏区"（内圆 + 弧带）
+// 从静态层恢复，再叠加动态图元。
 class HudRenderer {
 public:
     ~HudRenderer() { Release(); }
@@ -43,14 +48,23 @@ public:
     void DebugArcProfile();
 #endif
 
+#ifdef CONFIG_STACKCHAN_DEBUG_FRAME_DUMP
+    // 调试：把画布降采样为 80x60 的 RGB565 二进制帧，经串口发出，
+    // 主机侧可还原成 PNG 直接查看画面。只在显示线程调用。
+    void DumpFrame();
+#endif
+
 private:
-    // 静态层：开机绘制一次，此后每帧整行搬入画布
+    // 静态层：绘制导引环 / 刻度 / 弧槽，并把结果推到画布
     void RenderStaticRing();
-    // 把静态层逐行搬入画布缓冲，再把脏区（内圆 + 弧带）清成背景色
+    // 把脏区（内圆 + R=70 内圈环带 + 弧带）从静态层恢复到画布
     void BlitStaticAndClearDirty();
-    // 动态层：8 段进度弧（LVGL 图层）+ 中心辉光点阵（直接写缓冲）
-    void DrawArcs(float env);
-    void DrawDots(float env);
+    // 动态层：8 段进度弧（t 为开机后的秒数）
+    void DrawArcs(float t);
+    // 动态层：中心辉光点阵（t 秒、env 包络）
+    void DrawDots(float t, float env);
+    // 动态层：音节涟漪（env > 0.35 才画）
+    void DrawRipple(float t, float env);
     // 预烘三档高斯辉光贴片到内部 RAM 常量表
     static void BakeGlowPatches();
 
@@ -65,8 +79,8 @@ private:
     int cx_ = 160;
     int cy_ = 120;
     float env_ = 0.0f;
-    uint32_t tick_ = 0;      // 帧计数，用于点阵慢转
-    float progress_ = 0.0f;  // 8 段弧的整体推进量 0..1
+    uint32_t tick_ = 0;      // 帧计数（转储节流用）
+    int64_t start_us_ = 0;   // 首帧时间戳，用于计算 t（秒）
 };
 
 }  // namespace stackchan_hud
