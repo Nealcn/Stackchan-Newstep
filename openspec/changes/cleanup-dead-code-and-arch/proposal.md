@@ -19,13 +19,21 @@
 - 缺陷修复：开机 I²C 扫描改为默认关闭的 `CONFIG_STACKCHAN_I2C_DETECT`；`InitializePy32LedDevice()` 幂等化；CoreS3 音频编解码器补上与同族实现一致的 `data_if_mutex_`。
 - 构建验证：`xiaozhi.bin` 从 `0x3f6b90` 降至 `0x3f0980`（−25,872 字节），`ota_0` 余量由 1% 升至 2%。
 
+**已完成（第二批）**
+
+- 清理剩余“编译但不可达”的模块：`emote_display`、`emoji_collection` 中的 `Twemoji32/64`、`lcd_display` 中的 `RgbLcdDisplay`/`MipiLcdDisplay`。
+- 仓库卫生：移除上游遗留的 `README_zh.md`/`README_ja.md` 与仅被其引用的 `docs/v1/`、`docs/mcp-based-graph.jpg`；移除未启用的 `partitions/v2/`；把红外时代的过期规划文档标注为历史；清理随声波配网一起废弃的脚本。
+- 运行时缺陷修复：`~LcdDisplay` 重复释放、`subtitle_timer_` 悬空回调、`protocol_` 跨任务释放后访问、`BehaviorCfg` 数据竞争、`McpServer::tools_` 并发遍历、跨任务非原子标志、`Camera` 缺少虚析构、`HttpClient` 析构竞态导致的 Interrupt WDT 重启循环。
+- 触摸误触修复：FT6336 长按改用净位移、I²C 读失败跳过该帧、区分“舵机动作结束”与“电容基线稳定”、播报期间不判定摸头、人脸跟踪期守卫改用真实跟随标志。
+- 唤醒词误触修复：`Stop()` 清理 MultiNet 内部窗口状态、结果遍历不再漏记录、阈值 0.20 → 0.30。
+- 常在线通道修复：`IsTimeout()` 去掉日志副作用，改用 pong 刷新存活时间。
+- 构建配置收敛：146 个板型分支与 147 个板型选项收敛为唯一 `M5Stack Core S3`，`scripts/release.py` 仍可解析。
+- 架构拆分（行为不变）：`shizhou_avatar` 渲染器与板级驱动拆出为独立文件；清理 `lcd_display.cc` 中未启用的 WeChat 消息样式分支。
+
 **待完成**
 
-- 清理剩余“编译但不可达”的模块：`emote_display`、`emoji_collection` 中的 `Twemoji32/64`、`lcd_display` 中的 `RgbLcdDisplay`/`MipiLcdDisplay`，以及 `audio_service` 中关闭状态下仍执行的 `AudioDebugger` 分配与调用。
-- 仓库卫生：移除上游遗留的 `README_zh.md`/`README_ja.md` 与仅被其引用的 `docs/v1/`、`docs/mcp-based-graph.jpg`；移除未启用的 `partitions/v2/`；把红外时代的过期规划文档标注为历史或归档；清理随声波配网一起废弃的脚本。
-- 运行时缺陷修复：`~LcdDisplay` 重复释放、`subtitle_timer_` 悬空回调、`protocol_` 跨任务释放后访问、`BehaviorCfg` 数据竞争、`McpServer::tools_` 并发遍历、跨任务非原子标志、`Camera` 缺少虚析构。
-- 构建配置收敛：把 146 个板型分支与 147 个板型选项收敛到实际支持的板型，同时保证 `scripts/release.py` 仍能解析板型。
-- 架构拆分（行为不变）：把 3098 行的 `m5stack_core_s3.cc` 中的 avatar 渲染、MCP 工具注册、外设驱动拆为独立文件；清理 `lcd_display.cc` 中未启用的 WeChat 消息样式分支。
+- 真机冒烟验证：完整对话、触摸互动、舵机动作、拍照存卡、OTA 检查，确认无崩溃与误触。
+- 板级 MCP 工具注册迁出（需先为 `M5StackCoreS3Board` 建立声明头文件，属结构性重构）。
 
 **不在本次范围**
 

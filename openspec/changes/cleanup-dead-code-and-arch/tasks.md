@@ -55,6 +55,20 @@
 - [ ] 7.3 （待真机验证）执行完整真机冒烟：开机、热点配网、唤醒词「土豆土豆」、一问一答、语音打断、触摸/摸头/摇晃、舵机扫视、拍照存卡、OTA 版本检查；验证全部通过且无异常复位
 - [x] 7.4 更新 `README.md` 与 `CLAUDE.md` 记录本次清理的范围、镜像尺寸变化与验证结论，验证文档中引用的命令与文件均可对应
 
+## 8. 触摸与唤醒词误触修复
+
+- [x] 8.1 FT6336 长按摸头改用相对按下点的净位移（原逐帧累加，20ms 轮询下 1px 抖动 1.5s 可累加到 75px，越过 3px 阈值）；验证静止手指不再触发
+- [x] 8.2 `I2cDevice::ReadRegs` 改为返回 bool，读取失败时跳过该帧判定，不再沿用部分写入的残留坐标；验证 `Ft6336::UpdateTouchPoint` 返回失败
+- [x] 8.3 区分「舵机动作结束时刻」与「电容基线稳定时刻」，新增 `last_settle_ms_` 与 `kServoBaselineSettleMs(800ms)`，SI12T 守卫改用基线稳定时刻
+- [x] 8.4 SI12T 与 FT6336 两条路径均增加「播报期间不判定摸头」，切断自问自答循环
+- [x] 8.5 `IsTracking()` 改读 FaceTracker 内部真实跟随标志 `tracking_`（原为 `!IsPaused()`，静止时会把守卫降到短窗），`tracking_` 改为 `std::atomic<bool>`
+- [x] 8.6 `CustomWakeWord::Stop()` 调用 `multinet_->clean()` 清理模型内部滑动窗口状态（根因：普通语音被续接成唤醒词命中）
+- [x] 8.7 结果遍历循环条件去掉 `running_`，命中后仅跳过触发、不跳过其余结果的日志记录
+- [x] 8.8 唤醒词阈值 0.20 → 0.30（实测真实喊话 prob 仅 0.386~0.402，原阈值余量不足一倍）
+- [x] 8.9 `Protocol::IsTimeout()` 去掉日志副作用（纯查询函数被高频轮询，导致每秒刷一条 ERROR）
+- [x] 8.10 WebSocket 增加 `OnPong` 回调，用 pong 刷新存活时间（常在线空闲时服务端不发消息，120s 后必然误判超时）
+- [x] 8.11 同步更新 `docs/功能描述与使用手册.md`（删除已移除的红外章节、重编号、更新阈值与防误触发说明）、`docs/开发需求文档.md`（阈值 30%）、`BUGFIX.md`（新增 Bug #7/#8/#9）
+
 ## Workflow follow-up
 
 - Archive the change after the project's review requirements are satisfied.

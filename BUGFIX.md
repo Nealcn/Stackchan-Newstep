@@ -165,6 +165,65 @@ if (touch_point.num > 0 && power_save_timer_) {
 
 ---
 
+## Bug #7：设备无缘无故"自我摸头"（爱心表情 + 歪头 + 自说自话）
+
+### 现象
+设备在无人触碰时突然出现爱心表情、头部歪头，并播报「主人摸了摸土豆的头」，随后自己与自己对话。
+
+### 根因
+两条独立的触摸判定路径各自都有缺陷，共同导致误触发：
+
+1. **FT6336 屏幕长按**：位移用逐帧累加 `sum(|dx|+|dy|)`。20ms 轮询下，手指完全不动、仅靠读数抖动，1.5 秒内即可累加到 75px，远超原 3px 阈值 → 必然触发。
+2. **I²C 读失败沿用脏数据**：`ReadRegs` 失败时 buffer 可能只写了一部分，旧代码照常解析 → 坐标跳变直接越过位移门槛。
+3. **守卫用错时间量**：`last_move_end_ms_` 语义是"舵机走完动作的时刻"，却被当作"电容基线恢复时刻"使用。
+4. **播报期间不设防**：设备自身发声时喇叭震动会扰动电容基线，产生假触摸，并形成"自己说话→自己被摸头→再说话"的循环。
+
+### 修复
+- 长按摸头改用**相对按下点的净位移**，阈值 3px → 8px
+- `I2cDevice::ReadRegs` 改为返回 bool，读取失败时跳过该帧判定
+- 新增 `last_settle_ms_`（= 动作结束 + 800ms 基线稳定期），SI12T 守卫改用该时刻
+- SI12T 与 FT6336 两条路径均增加"播报期间不判定摸头"
+
+**修改文件**: `main/boards/m5stack-core-s3/m5stack_core_s3.cc`、`main/boards/m5stack-core-s3/board_drivers.h`、`main/boards/common/i2c_device.{h,cc}`
+
+---
+
+## Bug #8：正常说话被误识别为唤醒词
+
+### 现象
+正常说话时，设备当作听到了唤醒词「土豆土豆」并自行开始回应。
+
+### 根因
+1. **模型内部状态残留（主因）**：`CustomWakeWord::Stop()` 只清了 `input_buffer_`，没有调用 `multinet_->clean()`。MultiNet 是滑动窗口 + phoneme 累积的命令词匹配模型，关闭检测时模型仍带着累积的匹配量，下次 `Start()` 后会把普通语音**续接**成一次唤醒词命中 —— 表现为"关过之后特别容易误触发"。
+2. **结果循环漏记录**：`for (i < num && running_)` 中命中唤醒词后 `running_` 被置 false，剩余结果被静默跳过且不打日志，日志上少了记录。
+3. **阈值余量不足**：实测真实喊话的概率值仅 0.386~0.402，而阈值只有 0.20，余量不足一倍，普通语音容易越过。
+
+### 修复
+- `Stop()` 同步调用 `multinet_->clean()` 清理模型内部窗口状态
+- 结果循环条件去掉 `running_`，命中后仅跳过触发、不跳过记录
+- 阈值 0.20 → **0.30**（相对实测真实值仍留约 25% 余量）
+
+**修改文件**: `main/audio/wake_words/custom_wake_word.cc`、`sdkconfig.defaults`
+
+---
+
+## Bug #9：常在线通道空闲 120 秒后被误判超时
+
+### 现象
+串口每秒刷一条 `E Protocol: Channel timeout N seconds`，且设备每隔约 160 秒重连一次 WebSocket。
+
+### 根因
+1. `last_incoming_time_` 只在**收到服务端消息**时更新。常在线模式下设备空闲时服务端不主动发消息，120 秒后必然超时。
+2. `Protocol::IsTimeout()` 是被高频轮询的纯查询函数（`IsAudioChannelOpened()` 有 14 处调用点），却每次都打印一条 ERROR 日志 → 每秒刷屏。
+
+### 修复
+- `IsTimeout()` 去掉日志副作用，恢复为纯查询
+- WebSocket 增加 `OnPong` 回调，收到 pong 也刷新存活时间戳（pong 本身即链路活跃信号）
+
+**修改文件**: `main/protocols/protocol.cc`、`main/protocols/websocket_protocol.cc`
+
+---
+
 ## 编译 & 烧录
 
 ```bash
