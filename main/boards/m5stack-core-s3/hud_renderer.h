@@ -35,13 +35,22 @@ public:
     // 只允许在显示线程（LVGL 定时器回调）内调用。
     void Tick(float env);
 
+#ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+    // 调试：统计弧带内亮像素的角度分布（36 个 10 度分箱），
+    // 用于核对进度弧的起点、方向与填充比例。只读画布，不改内容。
+    void DebugArcProfile();
+#endif
+
 private:
     // 静态层：开机绘制一次，此后每帧整行搬入画布
     void RenderStaticRing();
     // 把静态层逐行搬入画布缓冲，再把脏区（内圆 + 弧带）清成背景色
     void BlitStaticAndClearDirty();
-    // 动态层：8 段进度弧 + 中心辉光点阵
-    void DrawDynamic(float env);
+    // 动态层：8 段进度弧（LVGL 图层）+ 中心辉光点阵（直接写缓冲）
+    void DrawArcs(float env);
+    void DrawDots(float env);
+    // 预烘三档高斯辉光贴片到内部 RAM 常量表
+    static void BakeGlowPatches();
 
     // 整数平方根（脏区跨度计算用；不用浮点，逐行调用 240 次）
     static int ISqrt(int v);
@@ -54,6 +63,8 @@ private:
     int cx_ = 160;
     int cy_ = 120;
     float env_ = 0.0f;
+    uint32_t tick_ = 0;      // 帧计数，用于点阵慢转
+    float progress_ = 0.0f;  // 8 段弧的整体推进量 0..1
 };
 
 }  // namespace stackchan_hud

@@ -98,7 +98,7 @@ public:
     void DumpAscii() {
         if (!buf_ || !canvas_) return;
         static const char kRamp[] = " .:-=+*#%@";
-        const int step_x = 5, step_y = 8;
+        const int step_x = 4, step_y = 4;
         char line[128];
         for (int y = 0; y < h_; y += step_y) {
             int n = 0;
@@ -236,6 +236,10 @@ private:
         // HUD 模式：整帧交给环形 HUD 渲染器（它复用同一块画布）
         if (hud_mode_ && hud_.Ready()) {
             hud_.Tick(stackchan_hud::EnvelopeRef().load(std::memory_order_relaxed));
+#ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+            // 必须在本线程（LVGL 任务）内转储，跨线程读画布会拿到画到一半的帧
+            if (++dump_tick_ % 100 == 0) { DumpAscii(); hud_.DebugArcProfile(); }
+#endif
             return;
         }
 
@@ -735,6 +739,9 @@ private:
     // 环形 HUD（与表情脸共用同一块画布）
     stackchan_hud::HudRenderer hud_;
     bool hud_mode_ = false;
+#ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
+    uint32_t dump_tick_ = 0;
+#endif
 
     Expression expression_ = Expression::Neutral;
     Overlay overlay_;
