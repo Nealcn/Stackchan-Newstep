@@ -642,6 +642,10 @@ void Application::InitializeProtocol() {
                             ESP_LOGW(TAG, "tts start: audio channel open failed");
                         }
                     }
+                    // 休眠中被推送叫起：先退出省电（恢复背光/待机扫视），否则会
+                    // "有声音但屏幕不亮、头不动"。唤醒只挂在 SetPowerSaveLevel 上，
+                    // 推送路径原本不经过它。
+                    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
                     SetDeviceState(kDeviceStateSpeaking);
                     tts_start_pending_.store(false);
                 });
@@ -1226,11 +1230,13 @@ bool Application::CanEnterSleepMode() {
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(protocol_mutex_);
-        if (protocol_ && protocol_->IsAudioChannelOpened()) {
-            return false;
-        }
+    // 常在线模型下 WS 通道在空闲时始终是开的（开机自动建连 + 5s ping/pong 刷新存活
+    // + 服务端 12h 空闲超时），原先用 protocol_->IsAudioChannelOpened() 当"会话进行中"
+    // 的判据会让设备永远睡不着（2026-11-29 修掉 120s 假超时后暴露）。
+    // 这里只挡真正需要醒着的瞬态：服务器刚推了 tts start、音频还在路上
+    // （tts_start_pending_ 在 Schedule 切状态之前就已置位，正好覆盖该窗口）。
+    if (tts_start_pending_.load()) {
+        return false;
     }
 
     if (!audio_service_.IsIdle()) {
