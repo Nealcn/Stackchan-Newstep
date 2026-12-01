@@ -23,7 +23,8 @@ import random
 import sys
 
 SEED = 20261130
-COUNT = 78
+# 规格写的是 78 点；实机观感偏密，按用户反馈减到 60（2026-12-01）
+COUNT = 60
 DEFAULT_OUT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "main", "boards", "m5stack-core-s3", "dottable.inc")

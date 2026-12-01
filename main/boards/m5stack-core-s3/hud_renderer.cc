@@ -23,12 +23,14 @@ static const char* TAG = "Hud";
 // ---------------------------------------------------------------------------
 static constexpr int kRArc = 87;
 static constexpr int kArcSegments = 8;
-static constexpr int kDotCount = 78;
+static constexpr int kDotCount = 60;  // 规格 78；实机偏密，按用户反馈减到 60
 static constexpr float kArcStartDeg = -83.0f;  // 第 0 段起点，0° = 正右，顺时针为正
 static constexpr float kArcSegDeg = 45.0f;     // 相邻段起点间隔
 static constexpr float kArcSpanDeg = 32.0f;    // 每段自身跨度（不是 45°）
 static constexpr float kArcHalfW = 2.0f;       // 半宽：AA 覆盖 84.5..89.5
-static constexpr float kDotMaxRadius = 60.0f;
+// 点阵外扩上限：规格 60；为放大说话时的跳动幅度放宽到 62，
+// 9x9 贴片最远到 66，仍在脏区清理半径（68）以内，距内圈导引环（70）留 3px。
+static constexpr float kDotMaxRadius = 62.0f;
 static constexpr float kDeg2Rad = 0.01745329252f;
 
 // 调色板（RGB565，规格第 5 节）。8 段弧与点阵共用，颜色按索引取。
@@ -426,9 +428,10 @@ void HudRenderer::DrawDots(float t, float env) {
         const float b = d.b * (1.0f / 255.0f);
         const float sz = 0.7f + d.s * (0.65f / 255.0f);
 
-        // 半径随包络外扩（最多 +30%），但绝不越过 60px
+        // 半径随包络外扩（最多 +55%，实机观感比规格的 +30% 更"跳"），
+        // 但绝不越过 kDotMaxRadius
         float r = d.r4 * 0.25f *
-                  (1.0f + 0.30f * env * (0.6f + 0.4f * sinf(t * 3.0f + b * 6.0f)));
+                  (1.0f + 0.55f * env * (0.6f + 0.4f * sinf(t * 3.0f + b * 6.0f)));
         if (r > kDotMaxRadius) r = kDotMaxRadius;
         // 缓慢公转：约 63 秒一圈，不是快速旋转
         const float th = d.theta10 * 0.1f + 0.10f * t * (0.4f + b);
