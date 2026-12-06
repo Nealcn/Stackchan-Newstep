@@ -159,6 +159,10 @@ public:
     uint32_t LastSettleMs() const { return last_settle_ms_; }
     // 人脸跟随是否处于活动状态（需要 FaceTracker 完整类型，定义在类外）
     bool IsTracking() const;
+    // 追踪器是否处于跟随状态（已 Resume 未 Pause）
+    bool IsTrackerResumed() const;
+    // 距上次追踪器 Resume() 的毫秒数；从未恢复过返回很大值
+    uint32_t MsSinceTrackerResume() const;
     // 诊断: 当前动作/排队动作(0=无 1=nod 2=shake 3=tilt), 供 self.get_servo_state
     int CurrentAction() const { return (int)anim_action_; }
     int PendingAction() const { return (int)pending_action_; }
@@ -274,6 +278,9 @@ public:
         if (paused_) {
             paused_ = false;
             has_prev_ = false;
+            // 恢复瞬间舵机会开始微动，电容基线被拉偏 → SI12T 可能报假触摸。
+            // 记录恢复时刻，供触摸判定侧屏蔽刚恢复的窗口。
+            resume_ms_ = (uint32_t)(esp_timer_get_time() / 1000);
             if (servo_) servo_->PauseScan();  // 未 Start(servo_ 为空)时不能被解引用
             ESP_LOGI("FaceTrack", "Resumed");
         }
@@ -282,6 +289,16 @@ public:
     bool IsPaused() const { return paused_; }
     // 是否正在跟随移动（内部 tracking_ 标志，而不是"tracker 已恢复"）
     bool IsActivelyTracking() const { return tracking_.load(); }
+    // 追踪器"已恢复"（未暂停）——用于判断是否处于追踪期。
+    // 不能用 IsActivelyTracking()：它表示"人脸正在移动"，追踪刚恢复、
+    // 人脸还没动时为 false，会让触摸判定误以为不在追踪期。
+    bool IsResumed() const { return !paused_.load(); }
+    // 距上次 Resume() 的毫秒数；从未恢复过返回很大值
+    uint32_t MsSinceResume() const {
+        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if (resume_ms_ == 0) return 0xFFFFFFFFu;
+        return now_ms - resume_ms_;
+    }
     float GetYaw() const { return yaw_; }
     float GetPitch() const { return pitch_; }
 
@@ -377,6 +394,7 @@ private:
     // Pause() 会走到 servo_->ResumeScan(), 摄像头不可用(未 Start, servo_ 为空)时直接空指针崩溃
     std::atomic<bool> paused_{true};
     std::atomic<bool> tracking_{false};
+    std::atomic<uint32_t> resume_ms_{0};   // 上次 Resume() 时刻(ms)，供触摸判定屏蔽
     bool has_prev_ = false;
     int no_move_count_ = 0;
     float yaw_ = 0.0f;
@@ -390,6 +408,19 @@ bool StackChanServo::IsTracking() const {
     // 仅"正在跟随移动"时返回 true。不能用 !IsPaused()：tracker 恢复但静止时
     // get 会用 400ms 短屏蔽窗，而 SI12T 基线尚未从上次移动恢复，导致误判摸头。
     return tracker_ && tracker_->IsActivelyTracking();
+}
+
+bool StackChanServo::IsTrackerResumed() const {
+    // 追踪器"已恢复"（未暂停）。与 IsTracking() 语义不同：
+    //   IsTracking()   = 人脸正在移动（舵机在动）
+    //   IsTrackerResumed() = 追踪器处于跟随状态（可能随时动）
+    // 触摸判定需要后者：追踪刚恢复、人脸还没动的窗口里，舵机一旦微动
+    // 就会拉偏 SI12T 基线。
+    return tracker_ && tracker_->IsResumed();
+}
+
+uint32_t StackChanServo::MsSinceTrackerResume() const {
+    return tracker_ ? tracker_->MsSinceResume() : 0xFFFFFFFFu;
 }
 
 // Nod/Shake/Tilt 的实现已内联到 StackChanServo::RequestAction/RunAnimLoop:
@@ -799,6 +830,7 @@ constexpr int kBehTouchGuardDefault     = 1500;  // 舵机动作后触摸屏蔽�
 constexpr int kBehTouchGuardMin         = 0;
 constexpr int kBehTouchGuardMax         = 5000;
 constexpr int kBehTouchGuardTrackingMs = 800;  // 人脸追踪期(舵机持续微动)触摸屏蔽窗(ms)
+constexpr uint32_t kTrackerResumeGuardMs = 1000;  // 追踪器刚恢复后的触摸屏蔽窗(ms)
 constexpr int kBehMotionGuardMs    = 500;  // 舵机活动期动作判定屏蔽窗(ms)
 
 struct BehaviorCfg {
@@ -862,7 +894,7 @@ private:
     bool low_batt_warned_ = false;
     bool exit_sleep_pending_ = false;
     bool face_tracker_started_ = false;   // 人脸跟随是否已 Start(未 Start 时 RestoreFaceTracker 不能操作 tracker)
-    bool power_save_sleeping_ = false;    // 省电休眠中: 动画收尾不恢复待机扫视(否则黑屏下乱动)
+    std::atomic<bool> power_save_sleeping_{false};  // 省电休眠中: 动画收尾不恢复待机扫视(否则黑屏下乱动)
     int64_t wakeup_grace_until_ms_ = 0;  // 唤醒后触摸抑制期的截止时间戳（ms）
     // ---- 触摸状态机（成员变量，替代 PollTouchpad 内的 static 局部）----
     bool was_touched_ = false;
@@ -1334,6 +1366,14 @@ private:
             int64_t now = esp_timer_get_time();
             const BehaviorCfg beh = SnapshotBehavior();
 
+            // 诊断：原始寄存器一变就打一条（稳定时静默，复现时能看到读数怎么变的）。
+            // 必须放在 guard 判断之前，否则被屏蔽期间的读数变化会漏掉。
+            if (out != si12t_last_state_) {
+                ESP_LOGI(TAG, "si12t reg 0x10: 0x%02x -> 0x%02x (z0=%d z1=%d z2=%d)",
+                         si12t_last_state_, out, out & 0x03, (out >> 2) & 0x03,
+                         (out >> 4) & 0x03);
+            }
+
             if (!beh.pet_enabled) {
                 // 总开关关闭：不识别触摸，但仍更新边沿状态，重新开启时不会误判
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
@@ -1354,17 +1394,25 @@ private:
             const uint32_t now_ms = (uint32_t)(now / 1000);
             const uint32_t settle_ms = servo_.LastSettleMs();
             const int since_settle_ms = (int)(int32_t)(uint32_t)(now_ms - settle_ms);
-            const bool tracking = servo_.IsTracking();
+            // 追踪期判定用"追踪器已恢复"而非"人脸正在移动"(IsTracking):
+            // 后者在"追踪刚恢复、人脸还没动"的窗口里为 false，会让这段最容易
+            // 出假触摸的时段被当成"不在追踪期"而失去保护。
+            const bool tracking = servo_.IsTrackerResumed();
             const int guard_ms = tracking
                 ? (beh.touch_guard_skip_tracking ? beh.touch_guard_ms
                                                  : kBehTouchGuardTrackingMs)
                 : beh.touch_guard_ms;
             const bool servo_recent = guard_ms > 0 && settle_ms != 0 &&
                                       since_settle_ms < guard_ms;
+            // 追踪器刚恢复的窗口：Resume() 之后舵机会开始跟随微动，
+            // SI12T 基线尚未重新稳定，此时的触摸一律不认。
+            const uint32_t since_resume_ms = servo_.MsSinceTrackerResume();
+            const bool tracker_just_resumed = since_resume_ms < kTrackerResumeGuardMs;
             // 设备自身发声时喇叭震动会扰动电容基线，播报期间不判定摸头
             const bool speaking = Application::GetInstance().GetDeviceState() ==
                                   kDeviceStateSpeaking;
-            const bool guard_now = servo_.IsAnimating() || servo_recent || speaking;
+            const bool guard_now = servo_.IsAnimating() || servo_recent || speaking ||
+                                   tracker_just_resumed;
             if (guard_now) {
                 // 必须同步边沿状态并清空去抖计数，避免屏蔽结束时补一个假上升沿
                 touch_streak[0] = touch_streak[1] = touch_streak[2] = 0;
@@ -1401,9 +1449,19 @@ private:
                     avatar_disp->OnPetted();
                 }
                 // HUD 模式下摸头只做本地反应，不发给服务器，避免触发 LLM 回复
+                // 省电（待机）模式下同样只做本地反应：待机时背光 PWM 已降到 50%、
+                // 灯环熄灭，SI12T 的电容基线会漂移，实测会出现数百毫秒的
+                // 假"触摸"读数（无人碰头也会连续 5 帧非零）→ 若发给服务器
+                // 就会自己开始一轮对话，正是"没人喊它却自己醒了"。
                 if (avatar_disp && avatar_disp->HudActive()) {
                     ESP_LOGI(TAG, "SI12T touch -> HUD local only (frames=%d cooldown=%ds)",
                              confirm_frames, beh.touch_cooldown_s);
+                } else if (power_save_sleeping_.load()) {
+                    // 省电态：唤醒设备（本地反应已由 OnPetted 给出），但不发服务器。
+                    // 触摸正是唤醒手势，这里必须唤醒；只是不发起对话。
+                    ESP_LOGI(TAG, "SI12T touch -> power-save local only (frames=%d)",
+                             confirm_frames);
+                    if (power_save_timer_) power_save_timer_->WakeUp();
                 } else {
                     static const char* msgs[] = {
                         "主人摸了摸土豆的头",
