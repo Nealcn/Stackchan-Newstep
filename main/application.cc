@@ -1109,6 +1109,10 @@ void Application::AbortSpeaking(AbortReason reason) {
 
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;
+    // 统一在这里启动 20 秒聆听超时计时：单击屏幕（ToggleChat）进入聆听的路径
+    // 原先不设 listening_start_time_，超时兜底不生效，会一直听下去 —— 旁边的人
+    // 说话会被转写并回答，表现为"没喊它也自己搭话"。
+    listening_start_time_ = esp_timer_get_time();
     SetDeviceState(kDeviceStateListening);
 }
 
