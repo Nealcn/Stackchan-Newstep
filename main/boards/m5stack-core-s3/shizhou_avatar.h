@@ -6,8 +6,10 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 
 #include "hud_renderer.h"
+#include "fx_arbiter.h"
 
 namespace shizhou_avatar {
 
@@ -76,13 +78,18 @@ public:
     // 此时保留表情脸，不崩溃也不重试。
     bool EnableHud() {
         if (!canvas_ || !buf_) return false;
-        if (hud_.Ready()) { hud_mode_ = true; return true; }
-        if (!hud_.Init(canvas_, buf_, w_, h_)) return false;
+        if (!hud_.Ready() && !hud_.Init(canvas_, buf_, w_, h_)) return false;
         hud_mode_ = true;
+        // 渲染层归属（仲裁器）：Draw() 以 Holds(kRender,"hud") 判定走 HUD；
+        // 开机 TryInitAvatar 与 SetHudMode 两条入口都经这里，不会漏
+        fx::Arbiter::Get().Acquire(fx::ClaimOf("hud"), lv_tick_get());
         return true;
     }
 
-    void DisableHud() { hud_mode_ = false; }
+    void DisableHud() {
+        hud_mode_ = false;
+        fx::Arbiter::Get().Release("hud", lv_tick_get());
+    }
     bool HudMode() const { return hud_mode_; }
 
     // 暂停/恢复整帧刷新（省电时用）。暂停期间 OnTick 直接返回、不重绘；
@@ -94,12 +101,57 @@ public:
     }
     bool Paused() const { return paused_; }
 
-    void SetExpression(Expression e) { expression_ = e; }
-    void SetOverlay(const Overlay& o) { overlay_ = o; }
+    // 表情写入统一入口（仲裁器）：先申请 kFace|kOverlay，成功才改写状态。
+    // src 取注册表名（"pet"/"mcp_emotion"/"tts_emotion"/"internal"/"restore"...），
+    // 被更高优先级持有者挡住时返回 false 且不改任何状态。
+    bool ApplyFace(const char* src, Expression e, const Overlay& o) {
+        if (!fx::Arbiter::Get().Acquire(fx::ClaimOf(src), lv_tick_get())) return false;
+        if (strcmp(src, "pet") == 0 && !pet_active_) {
+            // 首次进入摸头：记下进入前的表情/叠加，租约到期后由 OnTick 恢复
+            pet_saved_expr_ = expression_;
+            pet_saved_overlay_ = overlay_;
+            pet_active_ = true;
+        }
+        expression_ = e;
+        overlay_ = o;
+        return true;
+    }
+    // 兼容旧调用点：走 "internal" 来源（prio 50）
+    void SetExpression(Expression e) { ApplyFace("internal", e, overlay_); }
+    void SetOverlay(const Overlay& o) { ApplyFace("internal", expression_, o); }
+
     void StartSpeaking(uint32_t duration_ms) {
         speaking_until_ms_ = lv_tick_get() + duration_ms;
+        fx::Claim c = fx::ClaimOf("mouth");
+        c.ttl_ms = duration_ms;  // 租约 = 说话时长
+        fx::Arbiter::Get().Acquire(c, lv_tick_get());
     }
-    void StopSpeaking() { speaking_until_ms_ = 0; }
+    void StopSpeaking() {
+        speaking_until_ms_ = 0;
+        fx::Arbiter::Get().Release("mouth", lv_tick_get());
+    }
+
+    // 眼-颈协同（VOR）：头部还需转动的量映射成眼睛偏移目标；300 ms 无新请求自动归零。
+    // 可从非 LVGL 线程（FaceTracker 任务）调用：只写原子，不碰画布。
+    void SetLookLead(float h, float v) {
+        if (h > 0.40f) h = 0.40f; else if (h < -0.40f) h = -0.40f;
+        if (v > 0.40f) v = 0.40f; else if (v < -0.40f) v = -0.40f;
+        look_target_h_.store(h, std::memory_order_relaxed);
+        look_target_v_.store(v, std::memory_order_relaxed);
+        look_until_ms_.store(lv_tick_get() + 300, std::memory_order_relaxed);
+    }
+
+    // 调试/预览用（tools/avatar-preview 的 --gaze）：固定基础视线并停止随机扫视。
+    // 设备运行时不调用。
+    void SetGaze(float h, float v) {
+        if (h > 1.0f) h = 1.0f; else if (h < -1.0f) h = -1.0f;
+        if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+        gaze_target_h_ = h;
+        gaze_target_v_ = v;
+        gaze_h_ = h;
+        gaze_v_ = v;
+        gaze_locked_ = true;
+    }
 
     // 调试用：把画布按亮度栅格化成 ASCII 输出到串口，
     // 用于在没有摄像头的情况下确认画面内容。由 CONFIG_STACKCHAN_DEBUG_ASCII_DUMP 门控。
@@ -195,6 +247,7 @@ private:
 
     void OnTick() {
         if (paused_) return;  // 省电暂停：不重绘，画面保持最后一帧
+        fx::Arbiter::Get().Tick(lv_tick_get());  // 租约回收（50 ms 一次）
         tick_count_++;
         uint32_t now = lv_tick_get();
 
@@ -205,31 +258,56 @@ private:
             breath_ = sinf((tick_count_ % breath_period_steps_) * 2.0f * 3.14159265f / breath_period_steps_);
         }
 
+        // 摸头租约到期（或字段被抢走）→ 恢复进入摸头前的表情/叠加。
+        // restore 以最低优先级申请：期间若已有新表情持有则失败放弃。
+        if (pet_active_ && !fx::Arbiter::Get().Holds(fx::kFace, "pet")) {
+            pet_active_ = false;
+            ApplyFace("restore", pet_saved_expr_, pet_saved_overlay_);
+        }
+
+        // 眼-颈协同（VOR）：look 目标 300 ms 无新请求后归零，每帧一阶趋近 0.35
+        float look_target_h = 0.0f, look_target_v = 0.0f;
+        if ((int32_t)(now - look_until_ms_.load(std::memory_order_relaxed)) < 0) {
+            look_target_h = look_target_h_.load(std::memory_order_relaxed);
+            look_target_v = look_target_v_.load(std::memory_order_relaxed);
+        }
+        look_h_ += (look_target_h - look_h_) * 0.35f;
+        look_v_ += (look_target_v - look_v_) * 0.35f;
+
+        // 眨眼：目标 + 一阶趋近（0.30 / 50 ms）取代 1.0/0.0 跳变；区间保持不变
         if (BlinkAllowed()) {
             if (now >= next_blink_ms_) {
                 uint32_t mult = SlowBlink() ? 2 : 1;
                 if (eye_closed_) {
-                    eye_open_ratio_ = 1.0f;
                     next_blink_ms_ = now + mult * (2500 + (rand() % 2000));
                     eye_closed_ = false;
                 } else {
-                    eye_open_ratio_ = 0.0f;
                     next_blink_ms_ = now + 150 + (rand() % 200);
                     eye_closed_ = true;
                 }
             }
+            const float target = eye_closed_ ? 0.0f : 1.0f;
+            eye_open_ratio_ += (target - eye_open_ratio_) * 0.30f;
+            if (eye_open_ratio_ < 0.001f) eye_open_ratio_ = 0.0f;
+            if (eye_open_ratio_ > 0.999f) eye_open_ratio_ = 1.0f;
         } else {
             eye_open_ratio_ = 1.0f;
             eye_closed_ = false;
         }
 
-        if (SaccadeEnabled() && now - last_saccade_ms_ > 1500) {
-            gaze_h_ = (rand() % 21 - 10) / 10.0f;
-            gaze_v_ = (rand() % 21 - 10) / 10.0f;
+        // 扫视：每 1500 ms 换目标，先拿 kLook（look_saccade 最低优先级，
+        // face_track 持有时不抢）；目标由 gaze_ 一阶趋近（0.25 / 50 ms），不再瞬跳
+        if (!gaze_locked_ && SaccadeEnabled() && now - last_saccade_ms_ > 1500) {
+            if (fx::Arbiter::Get().Acquire(fx::ClaimOf("look_saccade"), now)) {
+                gaze_target_h_ = (rand() % 21 - 10) / 10.0f;
+                gaze_target_v_ = (rand() % 21 - 10) / 10.0f;
+            }
             last_saccade_ms_ = now;
         }
+        gaze_h_ += (gaze_target_h_ - gaze_h_) * 0.25f;
+        gaze_v_ += (gaze_target_v_ - gaze_v_) * 0.25f;
 
-        bool speaking = (speaking_until_ms_ != 0 && now < speaking_until_ms_);
+        bool speaking = fx::Arbiter::Get().Holds(fx::kMouth, "mouth");
         if (!speaking && speaking_until_ms_ != 0) speaking_until_ms_ = 0;
         if (speaking) {
             mouth_open_ = 0.2f + (rand() % 80) / 100.0f;
@@ -243,8 +321,9 @@ private:
     void Draw() {
         if (!canvas_) return;
 
-        // HUD 模式：整帧交给环形 HUD 渲染器（它复用同一块画布）
-        if (hud_mode_ && hud_.Ready()) {
+        // HUD 模式：整帧交给环形 HUD 渲染器（它复用同一块画布）。
+        // 判定看仲裁器归属：EnableHud 分配失败回落表情脸时 Holds 为假。
+        if (fx::Arbiter::Get().Holds(fx::kRender, "hud") && hud_.Ready()) {
             hud_.Tick(stackchan_hud::EnvelopeRef().load(std::memory_order_relaxed));
 #ifdef CONFIG_STACKCHAN_DEBUG_ASCII_DUMP
             // 必须在本线程（LVGL 任务）内转储，跨线程读画布会拿到画到一半的帧
@@ -302,6 +381,13 @@ private:
         d.color = c;
         d.opa = LV_OPA_COVER;
         lv_draw_triangle(layer, &d);
+    }
+
+    // 竖向压扁椭圆（半闭眼）：基于 FillRoundRect，不逐像素。
+    // rx==ry 时即圆，ry<rx 为胶囊形（视觉上即半闭眼）。
+    void FillEllipse(lv_layer_t* layer, int cx, int cy, int rx, int ry, lv_color_t c) {
+        if (rx <= 0 || ry <= 0) return;
+        FillRoundRect(layer, cx - rx, cy - ry, rx * 2, ry * 2, rx < ry ? rx : ry, c);
     }
 
     void FillRoundRect(lv_layer_t* layer, int x, int y, int w, int h, int radius, lv_color_t c) {
@@ -473,6 +559,16 @@ private:
 
         float gh, gv;
         GetGazeOverride(&gh, &gv);
+        // 眼-颈协同（VOR）：look lead 叠加在基础视线之上，合成后 clamp ±1.0
+        // （偏移系数 3.0、r=8 不变 → 最大 ±3 px = 37.5% 半径 ≤ 40%）。
+        // 固定视线表情（Thinking / Embarrassed / Glance）语义优先，不受 look lead 影响。
+        if (expression_ != Expression::Thinking && expression_ != Expression::Embarrassed &&
+            expression_ != Expression::Glance) {
+            gh += look_h_;
+            gv += look_v_;
+            if (gh > 1.0f) gh = 1.0f; else if (gh < -1.0f) gh = -1.0f;
+            if (gv > 1.0f) gv = 1.0f; else if (gv < -1.0f) gv = -1.0f;
+        }
         const int off_x = (int)(gh * 3.0f);
         const int off_y = (int)(gv * 3.0f);
 
@@ -606,8 +702,11 @@ private:
 
         const int r = 8;
 
-        if (eye_open_ratio_ > 0) {
-            FillCircle(layer, cx_base + off_x, cy + off_y, r, fg);
+        if (eye_open_ratio_ >= 0.15f) {
+            // 默认眼睛按开合度画竖向压扁椭圆（半闭态），ratio=1 时即原来的圆
+            int ry = (int)lroundf(r * eye_open_ratio_);
+            if (ry < 1) ry = 1;
+            FillEllipse(layer, cx_base + off_x, cy + off_y, r, ry, fg);
 
             if (expression_ == Expression::Angry || expression_ == Expression::Sad || expression_ == Expression::Crying) {
                 int x0 = cx_base + off_x - r;
@@ -756,6 +855,10 @@ private:
 
     Expression expression_ = Expression::Neutral;
     Overlay overlay_;
+    // 摸头恢复：进入摸头前记录的表情/叠加（design.md D4）
+    Expression pet_saved_expr_ = Expression::Neutral;
+    Overlay pet_saved_overlay_;
+    bool pet_active_ = false;
 
     uint32_t tick_count_ = 0;
     uint32_t next_blink_ms_ = 0;
@@ -767,6 +870,16 @@ private:
     float breath_ = 0.0f;
     float gaze_h_ = 0.0f;
     float gaze_v_ = 0.0f;
+    float gaze_target_h_ = 0.0f;
+    float gaze_target_v_ = 0.0f;
+    bool gaze_locked_ = false;  // 调试/预览 SetGaze 后停止随机扫视
+
+    // 眼-颈协同（VOR）：FaceTracker 任务写目标（原子），LVGL 任务 OnTick 读
+    std::atomic<float> look_target_h_{0.0f};
+    std::atomic<float> look_target_v_{0.0f};
+    std::atomic<uint32_t> look_until_ms_{0};
+    float look_h_ = 0.0f;
+    float look_v_ = 0.0f;
 
     float breath_amp_ = 3.0f;
     uint32_t breath_period_steps_ = 100;

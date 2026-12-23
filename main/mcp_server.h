@@ -319,6 +319,10 @@ public:
     }
 };
 
+// 设备自描述里的 guide 与 MCP initialize 的 instructions 共用同一段文本
+// （「附三」契约：两处内容一致）。
+const char* DeviceGuideText();
+
 class McpServer {
 public:
     static McpServer& GetInstance() {

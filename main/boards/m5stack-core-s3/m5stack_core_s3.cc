@@ -7,6 +7,7 @@
 #include "i2c_device.h"
 #include "axp2101.h"
 #include "mcp_server.h"
+#include "fx_arbiter.h"
 #include "settings.h"
 #include "sd/sd_card.h"
 #include "sd/sd_photo.h"
@@ -19,8 +20,10 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_ili9341.h>
+#include <esp_app_desc.h>
 #include <esp_timer.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -148,11 +151,14 @@ public:
 
     void SetFaceTracker(FaceTracker* ft) { tracker_ = ft; }
 
-    void Nod()   { RequestAction(HeadAction::kNod); }
-    void Shake() { RequestAction(HeadAction::kShake); }
-    void Tilt()  { RequestAction(HeadAction::kTilt); }
+    void Nod(const char* src = "anim")   { RequestAction(HeadAction::kNod, src); }
+    void Shake(const char* src = "anim") { RequestAction(HeadAction::kShake, src); }
+    void Tilt(const char* src = "anim")  { RequestAction(HeadAction::kTilt, src); }
 
     bool IsAnimating() const { return anim_running_; }
+    // 最近一次下发（MoveTo 记录）的 yaw/pitch，眼-颈协同取"头还要走多少"用
+    int LastYawDeg() const { return last_yaw_; }
+    int LastPitchDeg() const { return last_pitch_; }
     // 预计动作结束时刻(ms, 32 位回绕安全); 0 = 启动后尚未动作
     uint32_t LastMoveEndMs() const { return last_move_end_ms_; }
     // 舵机停下后电容基线稳定时刻(ms, 32 位回绕安全); 0 = 启动后尚未动作
@@ -184,7 +190,9 @@ private:
         // 定时器回调与 20ms 触摸轮询共用 esp_timer 任务: 不在这里做 UART I/O(会连带延迟触摸),
         // 投递到主线程执行
         Application::GetInstance().Schedule([self]() {
-            if (!self->scan_running_ || self->anim_running_) return;  // 动画/暂停中跳过
+            // 暂停中跳过；动画/跟随/摸头是否占着姿态字段由仲裁器判定（idle_scan 最低优先级 10）
+            if (!self->scan_running_) return;
+            if (!fx::Arbiter::Get().Acquire(fx::ClaimOf("idle_scan"), lv_tick_get())) return;
             int yaw = (rand() % 51) - 25;
             int pitch = 25 + (rand() % 11);
             ESP_LOGI("Servo", "[scan] 待机扫视 yaw=%d pitch=%d", yaw, pitch);
@@ -194,13 +202,25 @@ private:
 
     // 请求一次头部动作: 忙则同动作去重、异动作记 pending(动画结束后补做一次)。
     // pending 与闩锁复位必须同临界区, 否则补做动作会被永久搁浅
-    void RequestAction(HeadAction a) {
+    // src: 仲裁来源名（默认 "anim"；摸头的倾斜传 "pet" 以与 pet 的 kPose 同源续租）
+    void RequestAction(HeadAction a, const char* src = "anim") {
+        if (!fx::Arbiter::Get().Acquire(fx::ClaimOf(src), lv_tick_get())) {
+            // 被更高优先级持有者（如正在摸头）挡住 → 本次动作不执行
+            return;
+        }
         bool start = false;
+        bool replaced = false;
+        HeadAction replaced_old = HeadAction::kNone;
         {
             std::lock_guard<std::mutex> lk(anim_mtx_);
             if (anim_running_) {
                 if (a != anim_action_ && a != pending_action_) {
+                    if (pending_action_ != HeadAction::kNone) {
+                        replaced = true;
+                        replaced_old = pending_action_;
+                    }
                     pending_action_ = a;
+                    pending_src_ = src;
                     ESP_LOGI("Servo", "[anim] 忙(%d) → 动作 %d 排队补做", (int)anim_action_, (int)a);
                 } else {
                     ESP_LOGI("Servo", "[anim] 忙(%d) → 忽略重复动作 %d", (int)anim_action_, (int)a);
@@ -208,8 +228,12 @@ private:
             } else {
                 anim_running_ = true;
                 anim_action_ = a;
+                anim_src_ = src;
                 start = true;
             }
+        }
+        if (replaced) {
+            ESP_LOGW("Servo", "[anim] pending 覆盖 %d → %d", (int)replaced_old, (int)a);
         }
         if (!start) return;
         ESP_LOGI("Servo", "[anim] start %d", (int)a);
@@ -220,8 +244,11 @@ private:
                 anim_running_ = false;
                 anim_action_ = HeadAction::kNone;
                 pending_action_ = HeadAction::kNone;
+                anim_src_ = "anim";
+                pending_src_ = "anim";
             }
             ESP_LOGE("Servo", "[anim] 动画任务创建失败, 闩锁已复位");
+            fx::Arbiter::Get().Release(src, lv_tick_get());  // 释放本次申请的姿态字段
             OnAnimDone();  // 失败路径同样恢复跟随/扫视
         }
     }
@@ -242,6 +269,8 @@ private:
     std::atomic<bool> anim_running_{false};          // IsAnimating() 跨任务读
     HeadAction anim_action_ = HeadAction::kNone;     // anim_mtx_ 保护
     HeadAction pending_action_ = HeadAction::kNone;  // anim_mtx_ 保护
+    const char* anim_src_ = "anim";                  // anim_mtx_ 保护：当前动作的仲裁来源
+    const char* pending_src_ = "anim";               // anim_mtx_ 保护：排队动作的仲裁来源
     std::mutex anim_mtx_;  // 仅保护闩锁/排队字段, 绝不跨 MoveTo/vTaskDelay
     std::mutex bus_mtx_;   // 仅保护单次 SCS 事务
     int last_yaw_ = 0, last_pitch_ = 30;             // MoveTo 更新, 供动画取基准
@@ -265,10 +294,15 @@ public:
         ESP_LOGI("FaceTrack", "Started (paused until conversation)");
     }
 
+    // 眼-颈协同（VOR）：把"头还要转多少"（归一化）回调给 avatar 的 SetLookLead。
+    // 必须在 Start() 前注入（FaceTracker 任务运行期不再改）。
+    void SetLookLeadCallback(std::function<void(float, float)> fn) { look_lead_cb_ = std::move(fn); }
+
     void Pause(bool resume_scan = true) {
         if (!paused_) {
             paused_ = true;
             tracking_ = false;
+            fx::Arbiter::Get().Release("face_track", lv_tick_get());
             if (resume_scan && servo_) servo_->ResumeScan();
             ESP_LOGI("FaceTrack", "Paused (scan=%d)", resume_scan);
         }
@@ -361,6 +395,11 @@ private:
         }
 
         no_move_count_ = 0;
+        // 姿态/视线仲裁：被更高优先级（摸头/动画）占据时本轮不动
+        if (!fx::Arbiter::Get().Acquire(fx::ClaimOf("face_track"), lv_tick_get())) {
+            no_move_count_++;
+            return;
+        }
         if (!tracking_) {
             servo_->PauseScan();
             tracking_ = true;
@@ -384,11 +423,18 @@ private:
         if (pitch_ < 5) pitch_ = 5;
         if (pitch_ > 60) pitch_ = 60;
 
+        if (look_lead_cb_) {
+            // 眼先头后：头还要走多少（yaw ±45、pitch 5..60 → ±1 归一化，符号按现有轴）
+            const float dy = (yaw_ - (float)servo_->LastYawDeg()) / 45.0f;
+            const float dp = (pitch_ - (float)servo_->LastPitchDeg()) / 55.0f;
+            look_lead_cb_(-dy * 0.9f, -dp * 0.9f);
+        }
         servo_->MoveTo((int)yaw_, (int)pitch_, 150);
     }
 
     EspVideo* camera_ = nullptr;
     StackChanServo* servo_ = nullptr;
+    std::function<void(float, float)> look_lead_cb_;
     TaskHandle_t task_ = nullptr;
     // 默认 true: "未 Start == 已暂停"。默认 false 时 RestoreFaceTracker/SetStatus 的
     // Pause() 会走到 servo_->ResumeScan(), 摄像头不可用(未 Start, servo_ 为空)时直接空指针崩溃
@@ -428,6 +474,7 @@ uint32_t StackChanServo::MsSinceTrackerResume() const {
 
 void StackChanServo::RunAnimLoop() {
     HeadAction a = anim_action_;
+    const char* src = anim_src_;
     if (tracker_) tracker_->Pause(false);  // 让位动画(不恢复扫视)
     PauseScan();                           // 动画期间停待机扫视, 防止 15s 扫视抢舵机
     for (;;) {
@@ -448,12 +495,15 @@ void StackChanServo::RunAnimLoop() {
         }
 
         HeadAction next;
+        const char* next_src = src;
         {
             std::lock_guard<std::mutex> lk(anim_mtx_);
             if (pending_action_ != HeadAction::kNone) {
                 next = pending_action_;
                 pending_action_ = HeadAction::kNone;
                 anim_action_ = next;    // 连锁动作: 闩锁保持 true
+                anim_src_ = pending_src_;
+                next_src = anim_src_;
             } else {
                 anim_action_ = HeadAction::kNone;
                 anim_running_ = false;  // 与"清 pending"同一临界区
@@ -462,9 +512,12 @@ void StackChanServo::RunAnimLoop() {
         }
         if (next == HeadAction::kNone) break;
         a = next;  // 连锁动作之间不恢复跟随/扫视(否则扫视被重启会抢舵机)
+        src = next_src;
         ESP_LOGI("Servo", "[anim] 接续动作 %d", (int)a);
     }
     ESP_LOGI("Servo", "[anim] end");
+    // 释放姿态字段（来源是 "pet" 时一并清掉 pet 名下可能尚存的字段；此时 1500 ms 租约通常已过）
+    fx::Arbiter::Get().Release(src, lv_tick_get());
     OnAnimDone();  // 锁外调用
 }
 
@@ -571,18 +624,23 @@ public:
     void OnPetted() {
         if (!avatar_.IsReady()) return;
         DisplayLockGuard lock(this);
-        avatar_.SetExpression(shizhou_avatar::Expression::Loving);
         shizhou_avatar::Overlay o;
         o.heart_eyes = true;
         o.cheek_blush = true;
-        avatar_.SetOverlay(o);
+        // 仲裁：申请 pet 的 kFace|kOverlay|kLook|kPose（prio 70，租约 1500 ms）；
+        // 失败（被更高优先级挡住）→ 不进摸头。成功时 LvglAvatar 记下进入前的表情/叠加。
+        if (!avatar_.ApplyFace("pet", shizhou_avatar::Expression::Loving, o)) return;
         SetActiveLocked(true);
         BumpIdleTimerLocked();
         if (servo_) {
             // PollTouchpad/si12t 跑在非主线程: 舵机动作统一排到主线程, 与表情/IR 路径共用同一队列
-            Application::GetInstance().Schedule([this]() { if (servo_) servo_->Tilt(); });
+            // 摸头的倾斜以 "pet" 身份申请 kPose（同源续租，不会被自己的 pet 占用挡住）
+            Application::GetInstance().Schedule([this]() { if (servo_) servo_->Tilt("pet"); });
         }
     }
+
+    // 眼-颈协同：FaceTracker（core1 任务）经此把 look lead 目标送进 avatar（只写原子，不碰画布）
+    void SetLookLead(float h, float v) { avatar_.SetLookLead(h, v); }
 
     // 切换表情呈现方式：false=程序化表情脸，true=环形 HUD
     // 返回 false 表示 HUD 初始化失败（静态层分配不成功），此时保留表情脸
@@ -632,6 +690,12 @@ public:
     void RequestHudMode(bool on) { hud_mode_requested_ = on; }
 
     void SetEmotion(const char* emotion) override {
+        SetEmotionFrom("tts_emotion", emotion);
+    }
+
+    // src: 仲裁来源名——协议/系统路径为 "tts_emotion"(50)；MCP self.face.set_emotion
+    // 为 "mcp_emotion"(60)（能压过 TTS），由板级工具显式指定。
+    void SetEmotionFrom(const char* src, const char* emotion) {
         SpiLcdDisplay::SetEmotion(emotion);
         // 头部动作与情绪灯不再受 avatar 就绪状态影响: avatar 首帧需 153KB PSRAM,
         // 分配失败会每 500ms 重试且可能整轮开机不就绪, 原来会把表情驱动的点头/摇头整段丢弃。
@@ -654,8 +718,9 @@ public:
         DisplayLockGuard lock(this);
         HideEmojiBoxLocked();
         if (!avatar_.IsReady()) return;
-        avatar_.SetExpression(shizhou_avatar::MapEmotion(emotion));
-        avatar_.SetOverlay(shizhou_avatar::OverlayFor(emotion));
+        // 仲裁：HUD 激活时也照常 ApplyFace（状态照存，退出 HUD 时是最新表情）
+        avatar_.ApplyFace(src, shizhou_avatar::MapEmotion(emotion),
+                          shizhou_avatar::OverlayFor(emotion));
         if (emotion && strcmp(emotion, "sleepy") == 0) {
             // 只暂停扫视，不再隐藏顶栏/状态栏（官方行为：常显）
             if (face_tracker_) face_tracker_->Pause(false);
@@ -1583,6 +1648,66 @@ private:
             });
     }
 
+    // ---- 设备自描述 MCP 工具（「附三」契约，字段名 / caps 名称不要改）----
+    // 服务端会拿这个工具的返回覆盖 data/devices/<mac>.json（desc_source: manual → device）。
+    void RegisterDeviceDescribeMcpTool() {
+        auto& mcp = McpServer::GetInstance();
+        mcp.AddTool("self.device.describe",
+            "Device self-description (JSON).",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                // caps 只用契约约定的 9 个名称；servo/camera 按运行期可用性声明
+                const char* servo_cap = servo_ok_ ? "\"servo.pan_tilt\"," : "";
+                const char* cam_cap =
+                    (camera_ && camera_->IsOk()) ? "\"camera.gc0308\"," : "";
+                char caps[176];
+                snprintf(caps, sizeof(caps),
+                         "%s%s\"touch.head_si12t\",\"touch.screen_ft6336\","
+                         "\"imu.bmi270\",\"audio.play\",\"audio.mic\","
+                         "\"ui.panel\",\"ui.modes\"", servo_cap, cam_cap);
+                char buf[768];
+                snprintf(buf, sizeof(buf),
+                    "{\"schema\":1,\"device_family\":\"neal-gadget\","
+                    "\"model_id\":\"neal-stackchan-cores3\","
+                    "\"model_name\":\"StackChan (CoreS3 + K151 servo)\","
+                    "\"fw_version\":\"%s\","
+                    "\"ui\":{\"panel\":\"ili9342\",\"width\":320,\"height\":240,"
+                    "\"modes\":[\"face\",\"hud\"]},"
+                    "\"caps\":[%s],"
+                    "\"limits\":{\"yaw_deg\":[-45,45],\"pitch_deg\":[5,60]},"
+                    "\"guide\":\"%s\",\"face_mode\":\"%s\"}",
+                    esp_app_get_description()->version, caps, DeviceGuideText(),
+                    face_mode_hud_ ? "hud" : "face");
+                return std::string(buf);
+            });
+    }
+
+    // ---- 动效仲裁诊断 MCP 工具（只读，不每帧打印日志）----
+    void RegisterFxMcpTools() {
+        auto& mcp = McpServer::GetInstance();
+        mcp.AddTool("self.fx.get_claims",
+            "Read-only fx claims: field -> owner, lease ms.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                static const struct { fx::Field field; const char* name; } kFields[] = {
+                    {fx::kFace, "face"},     {fx::kOverlay, "overlay"},
+                    {fx::kLook, "look"},     {fx::kMouth, "mouth"},
+                    {fx::kPose, "pose"},     {fx::kLed, "led"},
+                    {fx::kRender, "render"},
+                };
+                cJSON* json = cJSON_CreateObject();
+                const uint32_t now = lv_tick_get();
+                for (const auto& f : kFields) {
+                    fx::FieldStatus st = fx::Arbiter::Get().Status(f.field, now);
+                    cJSON* item = cJSON_CreateObject();
+                    cJSON_AddStringToObject(item, "owner", st.owner);
+                    cJSON_AddNumberToObject(item, "ttl_ms", st.ttl_left_ms);
+                    cJSON_AddItemToObject(json, f.name, item);
+                }
+                return json;
+            });
+    }
+
     // ---- 交互灵敏度配置 MCP 工具（LLM 可见，走普通 AddTool）----
     void RegisterBehaviorMcpTools() {
         auto& mcp = McpServer::GetInstance();
@@ -1656,6 +1781,13 @@ private:
                          cfg.motion_thresh_cg, cfg.shake_peaks, cfg.motion_cooldown_s, (int)cfg.shake_enabled);
                 return BehaviorCfgToJson();
             });
+    }
+
+    // 眼-颈协同：把 FaceTracker 的 look lead 回调接到显示层（必须在 Start() 前调用）
+    void AttachLookLeadToDisplay(M5StackAvatarDisplay* avatar_display) {
+        face_tracker_.SetLookLeadCallback([avatar_display](float h, float v) {
+            if (avatar_display != nullptr) avatar_display->SetLookLead(h, v);
+        });
     }
 
     // ---- 人脸跟随/待机扫视恢复 ----
@@ -1830,7 +1962,8 @@ private:
                            "glance)";
                 }
                 if (display_ != nullptr) {
-                    display_->SetEmotion(emotion.c_str());
+                    auto* avatar_display = static_cast<M5StackAvatarDisplay*>(display_);
+                    avatar_display->SetEmotionFrom("mcp_emotion", emotion.c_str());
                 }
                 return true;
             });
@@ -1962,6 +2095,7 @@ private:
             auto* avatar_display = static_cast<M5StackAvatarDisplay*>(display_);
             if (avatar_display != nullptr) avatar_display->SetServo(&servo_);
             if (camera_ && camera_->IsOk()) {
+                AttachLookLeadToDisplay(avatar_display);
                 face_tracker_.Start(camera_, &servo_);
                 face_tracker_started_ = true;
                 servo_.SetFaceTracker(&face_tracker_);
@@ -2353,6 +2487,8 @@ public:
         InitializeI2c();
         RegisterBehaviorMcpTools();  // 无条件注册，独立于 py32_found_
         RegisterFaceModeMcpTools();  // 呈现方式切换工具
+        RegisterDeviceDescribeMcpTool();  // 设备自描述（self.device.describe）
+        RegisterFxMcpTools();        // 动效仲裁诊断（self.fx.get_claims）
         LoadFaceMode();              // 读取持久化的呈现方式（face / hud）
         InitializeAxp2101();
         InitializeAw9523();
@@ -2380,6 +2516,7 @@ public:
             avatar_display->SetServo(&servo_);
         }
         if (camera_ && camera_->IsOk() && servo_ok_) {
+            AttachLookLeadToDisplay(avatar_display);
             face_tracker_.Start(camera_, &servo_);
             face_tracker_started_ = true;
             servo_.SetFaceTracker(&face_tracker_);

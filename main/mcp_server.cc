@@ -19,6 +19,11 @@
 
 #define TAG "MCP"
 
+const char* DeviceGuideText() {
+    return "桌面小机器人：能听/说、转头、显示表情或环形 HUD。动作类工具用 "
+           "self.servo.*，显示模式用 self.screen.set_face_mode。";
+}
+
 McpServer::McpServer() {
 }
 
@@ -388,9 +393,22 @@ void McpServer::ParseMessage(const cJSON* json) {
             }
         }
         auto app_desc = esp_app_get_description();
-        std::string message = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"" BOARD_NAME "\",\"version\":\"";
-        message += app_desc->version;
-        message += "\"}}";
+        // 用 cJSON 构建，保证 instructions 文本里的引号/反斜杠正确转义；
+        // serverInfo.name / version 保持原样（BOARD_NAME / app_desc->version）。
+        cJSON* init = cJSON_CreateObject();
+        cJSON_AddStringToObject(init, "protocolVersion", "2024-11-05");
+        cJSON* caps = cJSON_CreateObject();
+        cJSON_AddItemToObject(caps, "tools", cJSON_CreateObject());
+        cJSON_AddItemToObject(init, "capabilities", caps);
+        cJSON* server_info = cJSON_CreateObject();
+        cJSON_AddStringToObject(server_info, "name", BOARD_NAME);
+        cJSON_AddStringToObject(server_info, "version", app_desc->version);
+        cJSON_AddItemToObject(init, "serverInfo", server_info);
+        cJSON_AddStringToObject(init, "instructions", DeviceGuideText());
+        char* json_str = cJSON_PrintUnformatted(init);
+        std::string message = json_str ? json_str : "{}";
+        if (json_str) cJSON_free(json_str);
+        cJSON_Delete(init);
         ReplyResult(id_int, message);
     } else if (method_str == "tools/list") {
         std::string cursor_str = "";

@@ -4,6 +4,52 @@
 
 ---
 
+## [2026-12-23] 眼-颈协同（VOR）+ 眨眼/扫视过渡（#2）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `StackChanServo::LastYawDeg/LastPitchDeg` | 只读访问器，返回 `last_yaw_/last_pitch_`（MoveTo 更新） | — |
+| 同上 | `FaceTracker::SetLookLeadCallback`、`Track()`、`M5StackAvatarDisplay::SetLookLead` | `Track()` 在 clamp 之后、`MoveTo` 之前计算 `dy=(yaw_-LastYawDeg())/45`、`dp=(pitch_-LastPitchDeg())/55` 并回调 `(-dy*0.9f, -dp*0.9f)`；板级构造函数/舵机恢复路径在 `Start()` 前注入回显 → `avatar_.SetLookLead`（只写原子） | `std::function` |
+| `main/boards/m5stack-core-s3/shizhou_avatar.h` | `SetLookLead`、`OnTick`、`DrawEye`、`FillEllipse`、`SetGaze` | look 目标 clamp ±0.40、`look_until_ms_=now+300`、原子存储；`OnTick` 一阶趋近 0.35/50ms、300ms 后目标归零；`DrawEye` 对非 Thinking/Embarrassed/Glance 把 look 叠加到 gaze 后 clamp ±1.0（系数 3.0、r=8 不变 → 最大 ±3px）；眨眼改目标 + 一阶趋近 0.30/50ms，`DrawEye` 在 ratio≥0.15 时画竖向压扁椭圆（`FillEllipse` 基于 `FillRoundRect`）、否则 4px 横线，`BlinkAllowed()==false` 保持全开；扫视 `gaze_h_/gaze_v_` 拆目标/现值，一阶趋近 0.25/50ms；`SetGaze`（预览 `--gaze` 用） | `std::atomic` |
+
+---
+
+## [2026-12-23] 动效仲裁模型 fx_arbiter（#1）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/boards/m5stack-core-s3/fx_arbiter.h/.cc` | `fx::Arbiter`、`fx::ClaimOf()` | 字段位掩码 `kFace/kOverlay/kLook/kMouth/kPose/kLed/kRender`；每字段 `{owner, prio, expire_at}`；`Acquire` 原子全有或全无（空闲/过期/同源续租/高优先级抢占），成功刷新租约；高优先级抢占打 `[arb] <src> preempt <owner> field=0x..`；`Release`/`Tick`/`Holds`/`Owner`/`Status`；portMUX 短临界区，锁内不碰 LVGL/UART；注册表 11 项（9 个来源 + `internal`/`restore`）集中定义 | `freertos/FreeRTOS.h` |
+| `main/boards/m5stack-core-s3/shizhou_avatar.h` | `OnTick`/`Draw`/`EnableHud`/`DisableHud`/`ApplyFace`/`StartSpeaking`/`StopSpeaking` | OnTick 开头 `Tick()` 回收租约；`Draw` 的 HUD 判定改 `Holds(kRender,"hud") && hud_.Ready()`；`EnableHud` 成功后 `Acquire("hud")`、`DisableHud` `Release("hud")`；`ApplyFace(src,e,o)` 申请 kFace+kOverlay 成功才写状态（`SetExpression/SetOverlay` 转调 `"internal"`）；`StartSpeaking(ms)` 申请 ttl=ms 的 `mouth`、`StopSpeaking` 释放，`speaking` 看 `Holds(kMouth,"mouth")`；随机扫视每 1500ms 先 `Acquire("look_saccade")` | `fx_arbiter.h` |
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `SetEmotionFrom`/`OnPetted`/`RequestAction`/`RunAnimLoop`/`FaceTracker::Track`/`Pause`/`IdleScanCb`/`RegisterFxMcpTools` | `SetEmotion`→`tts_emotion`(50)，MCP `self.face.set_emotion`→`mcp_emotion`(60)；摸头 `ApplyFace("pet", Loving, heart+blush)` 失败直接 return，`Tilt("pet")` 以 pet 身份申请 kPose，`OnTick` 发现 `!Holds(kFace,"pet")` 时 `ApplyFace("restore", prev...)` 恢复进入前表情；`RequestAction(a, src="anim")` 入口 `Acquire(ClaimOf(src))` 失败即不执行，pending 单槽存 `pending_src_`、覆盖打 `ESP_LOGW`，`RunAnimLoop` 结束 `Release(anim_src_)`；`FaceTracker::Track` 申请 `face_track`（失败 `no_move_count_++; return;`），`Pause()` 释放；`IdleScanCb` 用 `Acquire("idle_scan")` 取代 `anim_running_` 判断；新增只读工具 `self.fx.get_claims`（7 字段 owner + 剩余 ttl_ms，-1=常驻） | `fx_arbiter.h` |
+
+---
+
+## [2026-12-23] host 预览工具 `tools/avatar-preview/`（#3）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `tools/avatar-preview/Makefile` | `all` / `clean` | host 直接编译固件同一份 `shizhou_avatar.h`、`hud_renderer.cc`、`fx_arbiter.cc`（不复制、不改写）；`CXX` 可覆盖（默认 g++，`-std=c++17`，补 `-DM_PI`） | GNU make、host C++17 编译器 |
+| `tools/avatar-preview/preview.cpp` | `main()` | CLI `--expr/--overlay/--gaze/--speak/--hud/--frames/--tick-ms/--out/--dump80`；固定随机种子；输出 `frame_NNN.png`（stored deflate，无 zlib 依赖）+ 320×240 RGB565 raw；`--dump80` 输出与真机 `HudRenderer::DumpFrame` 载荷同构的 80×60 帧（8 字节头 + 4×4 平均） | `lvgl_shim` |
+| `tools/avatar-preview/lvgl_shim/lvgl.h` / `lvgl_shim.cpp` | 全部 | 最小 LVGL host 兼容层：`shizhou_avatar.h` 的 22 个 `lv_*` + `hud_renderer.cc` 的 2 个 invalidate；立即模式光栅化到 RGB565（4×4 超采样）；虚拟时钟与 `lv_timer` 驱动 | 无 LVGL 本体依赖 |
+| `tools/avatar-preview/lvgl_shim/esp_stubs.h` 等 | 桩头 | `heap_caps_malloc/free`、`esp_timer_get_time`、`ESP_LOG*`、`freertos/FreeRTOS.h`（portMUX 空操作）；`esp_heap_caps.h`/`esp_log.h`/`esp_timer.h` 为薄包装 | 标准库 |
+| `tools/avatar-preview/README.md` | — | 用法、与真机同源说明、非权威离线预览定位、已知差异 | — |
+
+另：为支持 `--gaze`，`shizhou_avatar.h` 新增 `LvglAvatar::SetGaze(h,v)`（固定基础视线并停止随机扫视；设备运行时不调用）。
+`fx_arbiter.cc` 在 host 编译时经 shim 的 `freertos/FreeRTOS.h` 把临界区退化为空操作（单线程）。
+
+---
+
+## [2026-12-23] 设备自描述（#5 固件侧）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/mcp_server.h` / `main/mcp_server.cc` | `DeviceGuideText()`；`ParseMessage()` 的 `initialize` 分支 | MCP `initialize` 响应新增 `instructions` 字段（与 `self.device.describe` 的 `guide` 同一段文本）；改用 cJSON 构建保证转义；`serverInfo.name`（`BOARD_NAME`）与 `version`（`esp_app_get_description()->version`）不变 | cJSON |
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `RegisterDeviceDescribeMcpTool()`；构造函数调用 | 新增只读 MCP 工具 `self.device.describe`（无参数）：返回 `schema/device_family=neal-gadget/model_id=neal-stackchan-cores3/model_name/fw_version/ui{panel,width,height,modes}/caps[]/limits{yaw_deg,pitch_deg}/guide` + 运行期 `face_mode`。`caps` 严格用契约 9 个名称，`servo.pan_tilt`/`camera.gc0308` 按 `servo_ok_`/`camera_->IsOk()` 声明 | `esp_app_desc.h`、`DeviceGuideText()` |
+
+契约以更新版文档「附三」（服务端 2026-12-23 已落地）为准：不改任何工具名、不接触服务端别名表。`face_mode` 取 `face_mode_hud_`（与 `self.screen.get_face_mode` 同源）。
+
+---
+
 ## [2026-12-19] 唤醒词阈值 0.30 → 0.38，压掉 0.37 档误唤醒
 
 **数据**（25 分钟抓包 `wake5.log` 及历史日志）：
