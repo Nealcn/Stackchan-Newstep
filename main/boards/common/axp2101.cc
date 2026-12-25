@@ -30,6 +30,12 @@ int Axp2101::GetBatteryLevel() {
     return ReadReg(0xA4);
 }
 
+int Axp2101::GetBatteryVoltageMv() {
+    uint8_t buf[2] = {0, 0};
+    if (!ReadRegs(0x34, buf, 2)) return -1;
+    return ((buf[0] & 0x3F) << 8) | buf[1];
+}
+
 float Axp2101::GetTemperature() {
     return ReadReg(0xA5);
 }

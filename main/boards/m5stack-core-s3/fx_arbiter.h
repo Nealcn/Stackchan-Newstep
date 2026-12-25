@@ -14,7 +14,7 @@ enum Field : uint16_t {
     kLook    = 1u << 2,   // 视线
     kMouth   = 1u << 3,   // 嘴型
     kPose    = 1u << 4,   // 头颈姿态（舵机）
-    kLed     = 1u << 5,   // 灯环（保留位，本期无写者）
+    kLed     = 1u << 5,   // 灯环（body_lights 使用）
     kRender  = 1u << 6,   // 渲染层（HUD / 表情脸）
 };
 

@@ -4,6 +4,105 @@
 
 ---
 
+## [2026-12-25] 语义化身体命令 `self.body.*`（§8.4）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/boards/m5stack-core-s3/fx_arbiter.cc` | `kRegistry` | 新增 3 个来源：`body_look`（kPose，prio 45，Intent，ttl 由 hold_s 给）、`body_gesture`（kPose，prio 50，Intent，动画收尾 Release）、`body_lights`（kLed，prio 50，Intent，ttl 由 hold_s 给）。优先级：`pet 70 > body_gesture/body_lights 50 > body_look 45 > anim 40 > face_track 30 > idle_scan 10` | — |
+| 同上 | `fx_arbiter.h` `kLed` 注释 | 灯环字段由"保留位"改为"body_lights 使用" | — |
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `RegisterBodyMcpTools()`、`ToolHandler()/ToolCall()` | 三个新工具共用一个 `std::function` 工厂（避免每个 lambda 类型各带一份 typeinfo/mangled name/manager/invoke）：<br>• `self.body.look(yaw, pitch, hold_s=2, move_ms=400)`：yaw/pitch 先按 Muse 口径夹回（-80..80 / -15..55），再夹回硬件安全窗口（yaw ±45 / pitch 5..60），返回 JSON 含生效值与 `clamped`；申请 `body_look` kPose 租约（ttl=hold_s×1000），失败返回 `{"ok":false,"error":"busy","owner":...}`；成功后投递主线程 `MoveTo`。<br>• `self.body.gesture(name = nod/shake/look_around)`：走 `RequestAction(..., "body_gesture")`，未知 name 返回错误串。<br>• `self.body.lights(r, g, b, hold_s=0)`：申请 `body_lights` kLed 租约，`led_manual_=true` 并发 12 灯帧；租约到期恢复自动灯。 | `fx_arbiter.h` |
+| 同上 | `HeadAction::kLookAround = 4`、`StackChanServo::LookAround()`、`RunAnimLoop()` | 新增"张望"头部动作（左 20° → 右 20° → 回中，各段 MoveTo 350/300 ms）；诊断编号注释补 `4=look_around`；`self.get_servo_state` 的动作编号说明同步更新 | — |
+| 同上 | `BoardMaintenanceTick()`（§8 维护 tick） | 每 100 ms 调 `Arbiter::Tick(lv_tick_get())`；`body_look_active_ && !Holds(kPose,"body_look")` → 清标志，仅当 `Owner(kPose)` 为空时回中 `(0,30)`（被 pet 抢占则不回中）；`body_lights_active_ && !Holds(kLed,"body_lights")` → 清标志，仅 owner 为空时 `led_manual_=false` + 刷新状态灯 | `fx_arbiter.h` |
+| 同上 | `self.servo.pan` / `self.servo.home` / `self.led.set_color` / `self.led.turn_off` / `self.led.auto` | 旧工具接管语义：调用时 `Release("body_look")` / `Release("body_lights")` 并清活动标志，避免到期逻辑覆盖旧工具的操作 | — |
+| 同上 | `PostMain(op, a, b, c)` | §8 新增的所有"投递主线程"动作（灯语刷新、body.look 移动、手势、灯色、回中、恢复自动灯、堵转采样、空闲卸力）共用一个 lambda 类型，统一 switch 分派 | — |
+
+`hold_s` 语义：直接复用 `fx_arbiter` 的 kPose/kLed 租约 TTL，不引入第二个计时器；
+`hold_s=0` 表示常驻（直到新的 look / 被抢占 / 被旧工具接管）。
+
+---
+
+## [2026-12-25] 说话灯语：LED 亮度随语音包络（§8.3）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `UpdateLedEnvelopeFrame()` | Speaking 期间每 80 ms 读 `stackchan::OutputEnvelope()`，取 `scale = 0.25 + 0.75×clamp(env,0,1)`，Speaking 基色 (255,120,0) 乘 scale 后发 12 灯帧。静音包络（≈0.06）→ scale≈0.295，保持最低可见亮度不熄灭 | `output_envelope.h` |
+| 同上 | `BoardMaintenanceTick()` 每 4 tick（≈80 ms） | 仅在 `state==kDeviceStateSpeaking && !led_manual_ && !低电量 && py32_dev_` 且无挂起调度时投递主线程执行；`led_env_pending_` 原子位防堆积 | — |
+| 同上 | `UpdateStatusLed(emotion)` | 原构造函数内的状态灯 lambda 抽为方法（非 Speaking → 聆听绿 / 待机灭）。手动灯（`led_manual_` / `body_lights` 持有 kLed）与低电量灭灯优先于包络调制 | — |
+| 同上 | `self.led.set_color / turn_off / auto` | 保留原语义；调用时接管 `body_lights` 租约；`led.auto` 额外刷新一次状态灯颜色 | — |
+
+实现边界：不调用 LVGL、不新建 FreeRTOS 任务、不新开音频→灯光通道（复用 `OutputEnvelope()` 原子）、
+不改变 `lv_timer` 的 50 ms 周期。
+
+---
+
+## [2026-12-25] 舵机卸力省电（§8.2）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `StackChanServo::torque_released_ / low_batt_cut_`、`ReleaseTorque(reason)`、`SetLowBattCut(bool)`、`IsTorqueReleased()/IsLowBattCut()` | 扭矩状态与开关。`WriteGoalLocked()` 入口：`low_batt_cut_` 时直接 return（不写总线）；`torque_released_` 时先 `EnableTorque(1,1)` + `EnableTorque(2,1)` 再写位置（无应答只限流告警）。`ReleaseTorque` 在 `bus_mtx_` 内关两路扭矩、置标志、已释放时不重复发送 | `SCSCL.h`（`EnableTorque`） |
+| 同上 | `BoardMaintenanceTick()` 每 100 ms | 空闲卸力触发：`servo_idle_release && !IsTorqueReleased() && !IsAnimating() && now - LastMoveEndMs() >= 1400` → 投递主线程 `ReleaseTorque("idle")`；日志 `[servo] torque off (idle)` | — |
+| 同上 | `InitializePowerSaveTimer()` `OnEnterSleepMode` | 省电/息屏（含 HUD 暂停）时投递主线程 `ReleaseTorque("power_save")`，**不额外发送位置移动指令** | — |
+| 同上 | `InitializePowerSaveTimer()` `OnExitSleepMode` | 退出省电后主线程块：`ResumeScan()` 之后若 `IsTorqueReleased()` 则 `MoveTo(LastYawDeg(), LastPitchDeg(), 200)` 回位（先使能扭矩再写位） | — |
+| 同上 | `batt_timer_` 回调（60 s） | 低电量判据：`!charging && (level>0 && level<=20 \|\| volt_mv>0 && volt_mv<=3500)`；边沿触发 `SetLowBattCut(true)` + 灭灯，解除时 `SetLowBattCut(false)` + 刷新状态灯。日志 `[batt] level=%d%% charging=%d volt=%dmV low=%d` | — |
+| 同上 | `IdleScanCb` | 低电量期间跳过待机扫视（不写总线） | — |
+| `main/boards/common/axp2101.h/.cc` | `GetBatteryVoltageMv()` | 新增电池电压读取：`ReadRegs(0x34, buf, 2)` → `((buf[0] & 0x3F) << 8) | buf[1]`，读取失败返回 -1（-1 时不参与低电量判据，可退回纯百分比） | `i2c_device.h` |
+| 同上 | `BehaviorCfg` / `LoadBehaviorCfg` / `SaveBehaviorCfg` / `BehaviorCfgToJson` / `self.behavior.get_config` / `self.behavior.set` | 新增布尔项 `servo_idle_release`（默认 true）。**NVS 短键 `servo_idle_rel`**（14 字符，守 NVS 15 字符上限；JSON 字段名仍是 `servo_idle_release`，沿用 `guard_track` ↔ `touch_guard_skip_tracking` 先例） | `settings.h` |
+
+低电量保护语义：卸力 + 灭灯 + `MoveTo` 跳过不写总线；充电或电量/电压恢复后解除并恢复正常灯控与舵机行为。
+
+**真机实测（2026-12-25）**：
+- 空闲 1.4 s 后串口出现 `[servo] torque off (idle)`（多次复现）；卸力态下 `MoveTo` 后 `IsTorqueReleased()` 归 0（自动重新使能）。
+- **卸力下垂结论**：4 个姿态（yaw 0 / pitch 55、30、5，以及 yaw 45 / pitch 30）各卸力保持 4 s，
+  位置读数变化均为 `0 raw`（0.00°）→ **本机无重力下垂**，`servo_idle_release` 保持默认 `true`。
+- **电池电压校准**：`GetBatteryVoltageMv()` 读数 `4157 / 4156 mV`，对应 `level=100% charging=0`，
+  与满电 ~4.2 V 吻合 → 电压寄存器（0x34/0x35）公式可用，低电量 `≤3500 mV` 判据按设计生效。
+- 省电/息屏路径：`PowerSaveTimer` 60 s 进入省电时，因空闲卸力已在 1.4 s 前完成，`power_save` 卸力
+  为幂等 no-op（不重复发命令）；将 `servo_idle_release=false` 后实测看到 `[servo] torque off (power_save)`，
+  唤醒（`Exiting power save mode`）后 `MoveTo(last)` 回位并重新使能扭矩（`IsTorqueReleased()` 归 0）。
+- 压力/回归：连续 30 次 `body.look / gesture / lights` 调用（含动画排队覆盖/忽略重复）无 panic、无泄漏；
+  空闲运行 3.5 分钟 0 panic、0 次 `[stall]` 误报、PSRAM 恒定（3,676,560 B，min 3,375,460 B）。
+
+---
+
+## [2026-12-25] 舵机堵转保护 + 运行时窗口动态收紧（§8.1）
+
+| 文件 | 位置 | 功能 | 依赖 |
+|---|---|---|---|
+| `main/boards/m5stack-core-s3/m5stack_core_s3.cc` | `StackChanServo::ReadTelemetry()` / `ReadAxisLocked()` | 只读遥测：`bus_mtx_` 内对 ID1/ID2 各一次 `FeedBack(id)`（一次事务读 15 字节），用 `ReadPos(-1)/ReadLoad(-1)/ReadTemper(-1)/ReadCurrent(-1)` 从 `Mem` 解码；该轴无应答时四项全 -1（未知），绝不以 0 代替 | `SCSCL.h` |
+| 同上 | `self.servo.telemetry` MCP 工具 | 只读、无参数，返回 `{"yaw":{"pos","load","current","temp"},"pitch":{...}}`；`!servo_ok_` 时返回与 `self.get_servo_state` 一致的 "servo not available (UART init failed)" 错误串 | `mcp_server.h` |
+| 同上 | `PollStall()` / `EvalAxisLocked()` / `ClampRuntimeLocked()` / `CheckStallTimeout()` / `ReleaseStallTimeoutLocked()` | 堵转判定与窗口收紧（详见下） | — |
+| 同上 | `MoveTo()` / `WriteGoalLocked()` | `MoveTo` 抽出总线写为 `WriteGoalLocked()`（低电量跳过 / 卸力态先使能扭矩）；写位前按该轴运行时窗口夹取 raw，被夹改时按生效 raw 反算 `last_yaw_/last_pitch_` | — |
+| 同上 | `BoardMaintenanceTick()` | 每 100 ms 在"动作在飞或刚结束（`now - last_move_end <= 150` 或 `IsAnimating()`）"时投递主线程执行 `PollStall()`；每 100 ms 调 `CheckStallTimeout(now_ms)`。采样只在动作期间发生，空闲不采样 | — |
+
+**判定阈值**（照抄 Muse `hal_servo.cpp`）：`STALL_MIN_TARGET_DELTA_RAW=8`、`STALL_MAX_POS_DELTA_RAW=1`、
+`STALL_CURRENT_RISE_THRESH=80`、`STALL_LOAD_RISE_THRESH=150`、`STALL_CURRENT_ABS_THRESH=350`、
+`STALL_LOAD_ABS_THRESH=650`、`STALL_CONFIRM_SAMPLES=2`；采样周期 100 ms。
+
+**判定规则**：仅当 `|goal − pos| > 8 raw` 才评估；连续 2 次有效采样满足"位置变化 ≤ 1 raw"且
+"（电流增量 ≥ 80 或负载增量 ≥ 150 或 |电流| ≥ 350 或 |负载| ≥ 650）"判堵转；
+**读不到位置（`ReadPos == -1`）视为未知**：不计入确认、清零连续计数、绝不触发堵转。
+
+**收紧与解除**：判堵时以当前位置收紧该轴运行时窗口（正向堵 → 上限收到当前位置；负向 → 下限），
+并在同一把锁内把目标 hold 在该位（不再向堵转方向施力）；此后所有 `MoveTo` 目标被夹进收紧后的窗口。
+解除条件（自定，写在此处）：**① 目标反向回撤 ≥ 2°（raw 差 ≥ 7）立即解除**（恢复初始窗口，
+日志 `[stall] release axis=… reason=reverse`）；**② 距上次堵转 ≥ 5 秒且无新堵转自动解除**
+（`reason=timeout`）。初始窗口 = yaw ±45°（raw 316..604）、pitch 5..60°（raw 636..812）。
+
+**真机实测（`self.servo.telemetry`，2026-12-25）**：
+
+| 状态 | yaw pos | yaw load | yaw current | yaw temp |
+|---|---|---|---|---|
+| 静止保持 | 458 | -45 | **0** | 24 |
+| 移动中（`MoveTo` 800 ms） | 406→586 | -150 ~ +180 | **0** | 25 |
+| 卸力后（torque off） | 458 | 0 | **0** | 24 |
+
+结论：本机 hub 的 `ReadLoad` 有真实变化（保持 -45 / 移动 -150..+180 / 卸力归 0），
+`ReadTemper` 23–25 °C 正常，`ReadPos` 正常；
+**`ReadCurrent` 恒为 0 —— 该 hub 不返回电流读数**。因此堵转判据实际依赖 `load` 分支
+（增量 ≥ 150 / 绝对值 ≥ 650），`current` 分支保留但在本机恒不触发；无应答时四项 -1 且被当作未知。
+
+---
+
 ## [2026-12-23] 眼-颈协同（VOR）+ 眨眼/扫视过渡（#2）
 
 | 文件 | 位置 | 功能 | 依赖 |

@@ -17,6 +17,9 @@ const Claim kRegistry[] = {
     {"mcp_emotion",  kFace | kOverlay,                              60, Phase::Affect,   0},
     {"tts_emotion",  kFace | kOverlay,                              50, Phase::Affect,   0},
     {"mouth",        kMouth,                                        50, Phase::Affect,   0},  // ttl 由 StartSpeaking(ms) 给
+    {"body_gesture", kPose,                                         50, Phase::Intent,   0},  // RunAnimLoop 收尾 Release
+    {"body_look",    kPose,                                         45, Phase::Intent,   0},  // ttl 由 hold_s 给
+    {"body_lights",  kLed,                                          50, Phase::Intent,   0},  // ttl 由 hold_s 给
     {"anim",         kPose,                                         40, Phase::Intent,   0},  // RunAnimLoop 收尾 Release
     {"face_track",   kPose | kLook,                                 30, Phase::Intent,   400},  // 每 100 ms 续租
     {"idle_scan",    kPose,                                         10, Phase::Motor,    3000},

@@ -10,6 +10,7 @@ public:
     bool IsDischarging();
     bool IsChargingDone();
     int GetBatteryLevel();
+    int GetBatteryVoltageMv();
     float GetTemperature();
     void PowerOff();
 
