@@ -4,6 +4,28 @@
 
 ---
 
+## [2026-12-25] §8 板级功能评审修订（D1–D5）
+
+对应 openspec change `muse-board-features-review-fixes`。**只改 `main/boards/m5stack-core-s3/m5stack_core_s3.cc` + 本文件**；不新增/改名 MCP 工具与参数，不改阈值/卸力时机/灯语公式。
+
+| 项 | 位置 | 修订 | 说明 |
+|---|---|---|---|
+| D1 | `StackChanServo::PollStall()` | **只 hold 堵转轴**：`hold_y = y_stall ? ys.pos : yaw_ax_.goal_raw`、`hold_p = p_stall ? ps.pos : pitch_ax_.goal_raw`；角度取 `y_stall ? (hold_y-460)*5/16 : last_yaw_`、`p_stall ? (hold_p-620)*5/16 : last_pitch_` | 修 bug：原实现任一轴堵转会把两轴都写回当前位，偏离 `servo-stall-protection` "让该轴停在该位置" 的要求；非堵转轴现保留 `goal_raw`/`last_yaw_`/`last_pitch_` |
+| D2 | `M5StackCoreS3Board::IsLowBattCut()` / `batt_timer_` / `ServoRecoveryLoop` | `low_batt_cut_` **单一真值**：board 新增 `IsLowBattCut()`（`servo_ok_` 时读 `servo_.IsLowBattCut()`，否则读 board 本地标志），替换 `UpdateStatusLed`/`UpdateLedEnvelopeFrame`/`BoardMaintenanceTick`/`OnExitSleepMode` 的 board 标志读取；`batt_timer_` 边沿只在 `servo_ok_` 时调 `servo_.SetLowBattCut(low)`，否则只写本地回退标志；`ServoRecoveryLoop` 恢复时把本地标志同步给 servo 并清本地 | `!servo_ok_` 时 LED 灭灯仍需本地标志；消除两处状态混读与反向补写 |
+| D3 | `ClampRuntimeLocked()` / 删除 `CheckStallTimeout()` / `BoardMaintenanceTick()` | 堵转 **5 s 超时解除并入 `ClampRuntimeLocked()`**，顺序固定为：超时解除（`reason=timeout`）→ 反向回撤 ≥2°（`reason=reverse`）→ 夹取；删除 `CheckStallTimeout()` 及 esp_timer 维护 tick 的调用 | 原 100 ms 超时检查在 esp_timer 任务里获取 `bus_mtx_`，而主线程 UART 事务（无应答最坏 4×30 ms）会长时间持锁 → 阻塞触摸轮询/定时器。现 `stalled`/窗口只被主线程锁内访问；**语义等价**：`stalled` 仅被 `ClampRuntimeLocked` 读取，每次 `MoveTo` 先判超时；无 `MoveTo` 时窗口不可观测 |
+| D4 | `ToolCall()` / `PostMain()` / `RegisterBodyMcpTools()` / `RegisterActionMcpTools()` | `self.body.gesture` 直接映射 `(int)HeadAction`（nod=1、shake=2、look_around=4）；`PostMain` 的 `kOpGesture` 改 `switch ((HeadAction)a)`，未知值 `default: break`（不再兜底成 look_around）；`self.servo.telemetry` 注册移入 `RegisterBodyMcpTools()` 与 `ToolCall` 处理器相邻 | 消除同一动作两套编号（0/1/2 vs 1/2/3/4）与注册点/实现点分离 |
+| D5 | `StackChanServo::WarnDue()` / `SetLedAll()` / `RestoreAutoLed()` | 限流告警 3 处（torque-on、MoveTo 无应答、torque-off）共用 `WarnDue(last_warn_us)`（3 s 节流，三处各自独立计数）；多份"填 12 灯 + `Py32SetLedFrame`"抽 `SetLedAll(uint16_t)`；`self.led.auto` 与 `kOpLedAuto` 共用 `RestoreAutoLed()` | 日志文案与失败日志保持不变 |
+
+**验证（2026-12-25，临时探针验证后已移除，未入库）**：
+- 编译通过；`xiaozhi.bin` = **0x3f79c0 = 4,160,192 B**（相对 4,160,240 B **-48 B**），`ota_0` 余 0x8640 = 34,368 B。
+- D1 探针（注入假采样：yaw pos=450/load=700、pitch pos=690/load=0，目标 yaw=600/pitch=700）：
+  `[fix] D1 yaw stalled=1 goal=450 | pitch stalled=0 goal=700 deg_delta=0` ✓。
+- D3 探针：堵转后回拨 `stall_ms` 6 s → 先 `[stall] release axis=yaw reason=timeout`，`ClampRuntimeLocked(443)=443`、`stalled=0`；重新堵转后 `ClampRuntimeLocked(443)` → `reason=reverse`、`443`、`stalled=0` ✓（超时先于反向）。
+- D4 探针：`gesture nod/shake/look_around` → `[anim] start 1` / `start 2` / `start 4`；`wave` → `invalid gesture: wave (valid: nod, shake, look_around)` 且无动画启动 ✓。
+- 启动日志：`Add tool: self.servo.telemetry`（一次）+ `self.body.look/gesture/lights` 均注册 ✓。
+
+---
+
 ## [2026-12-25] 语义化身体命令 `self.body.*`（§8.4）
 
 | 文件 | 位置 | 功能 | 依赖 |

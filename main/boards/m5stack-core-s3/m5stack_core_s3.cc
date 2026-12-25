@@ -144,19 +144,13 @@ public:
         bool y_stall = EvalAxisLocked(yaw_ax_, ys, now_ms, "yaw");
         bool p_stall = EvalAxisLocked(pitch_ax_, ps, now_ms, "pitch");
         if (y_stall || p_stall) {
-            // hold 在当前位，不再向堵转方向施力（同锁内走统一写位出口）
-            int hold_y = ys.ok ? ys.pos : yaw_ax_.goal_raw;
-            int hold_p = ps.ok ? ps.pos : pitch_ax_.goal_raw;
-            WriteGoalLocked(hold_y, hold_p, (hold_y - 460) * 5 / 16,
-                            (hold_p - 620) * 5 / 16, 200);
+            // 仅 hold 堵转轴；另一轴保留原目标与角度记录（不被拽停在半路）
+            int hold_y = y_stall ? ys.pos : yaw_ax_.goal_raw;
+            int hold_p = p_stall ? ps.pos : pitch_ax_.goal_raw;
+            int deg_y = y_stall ? (hold_y - 460) * 5 / 16 : last_yaw_;
+            int deg_p = p_stall ? (hold_p - 620) * 5 / 16 : last_pitch_;
+            WriteGoalLocked(hold_y, hold_p, deg_y, deg_p, 200);
         }
-    }
-
-    // 堵转超时解除（5s 无新堵转）：只动状态、不做总线 I/O
-    void CheckStallTimeout(uint32_t now_ms) {
-        std::lock_guard<std::mutex> lk(bus_mtx_);
-        ReleaseStallTimeoutLocked(yaw_ax_, "yaw", now_ms);
-        ReleaseStallTimeoutLocked(pitch_ax_, "pitch", now_ms);
     }
 
     // 扭矩开关状态（§8.2）与卸力/低电量保护
@@ -342,8 +336,10 @@ private:
         return s;
     }
 
-    // 运行时窗口夹取（bus_mtx_ 内）：stalled 时反向回撤 ≥2°（raw 差 ≥7）立即解除
+    // 运行时窗口夹取（bus_mtx_ 内）：先超时解除（≥5s），再反向回撤 ≥2°（raw 差 ≥7）解除，最后夹取
     int ClampRuntimeLocked(AxisStall& ax, int raw, const char* name) {
+        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        ReleaseStallTimeoutLocked(ax, name, now_ms);
         if (ax.stalled && (raw - ax.stall_pos_raw) * ax.stall_dir <= -7) {
             ax.stalled = false;
             ax.raw_min = ax.init_min;
@@ -356,19 +352,23 @@ private:
         return raw;
     }
 
+    // 限流告警(3s)：同一类告警 3 秒内只打一次（每处调用方各自持有 last_warn_us）
+    static bool WarnDue(int64_t& last_warn_us) {
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - last_warn_us <= 3000000LL) return false;
+        last_warn_us = now_us;
+        return true;
+    }
+
     // 写两轴目标（bus_mtx_ 内）：低电量跳过；卸力态先使能扭矩再写位
     void WriteGoalLocked(int yaw_pos, int pitch_pos, int yaw_deg, int pitch_deg, int time_ms) {
         if (low_batt_cut_.load()) return;
         if (torque_released_.load()) {
             int e1 = bus_.EnableTorque(1, 1);
             int e2 = bus_.EnableTorque(2, 1);
-            if (e1 <= 0 || e2 <= 0) {
-                static int64_t last_warn_us = 0;
-                int64_t now_us = esp_timer_get_time();
-                if (now_us - last_warn_us > 3000000LL) {
-                    last_warn_us = now_us;
-                    ESP_LOGW("Servo", "[servo] torque on 无应答 (r=%d,%d)", e1, e2);
-                }
+            static int64_t last_warn_us = 0;
+            if ((e1 <= 0 || e2 <= 0) && WarnDue(last_warn_us)) {
+                ESP_LOGW("Servo", "[servo] torque on 无应答 (r=%d,%d)", e1, e2);
             }
             torque_released_ = false;
         }
@@ -377,9 +377,7 @@ private:
         if (r1 <= 0 || r2 <= 0) {
             // 限流告警(3s): 指令发出但无应答 = 舵机未上电/接线/ID/波特率问题
             static int64_t last_warn_us = 0;
-            int64_t now_us = esp_timer_get_time();
-            if (now_us - last_warn_us > 3000000LL) {
-                last_warn_us = now_us;
+            if (WarnDue(last_warn_us)) {
                 ESP_LOGW("Servo", "[bus] MoveTo 无应答 yaw=%d pitch=%d (r=%d,%d)", yaw_deg,
                          pitch_deg, r1, r2);
             }
@@ -456,9 +454,7 @@ private:
         torque_released_ = true;
         if (r1 <= 0 || r2 <= 0) {
             static int64_t last_warn_us = 0;
-            int64_t now_us = esp_timer_get_time();
-            if (now_us - last_warn_us > 3000000LL) {
-                last_warn_us = now_us;
+            if (WarnDue(last_warn_us)) {
                 ESP_LOGW("Servo", "[servo] torque off (%s) 无应答 (r=%d,%d)", reason, r1, r2);
             }
         } else {
@@ -1535,8 +1531,7 @@ private:
         uint8_t cmd[2] = {0x24, 12};
         i2c_master_transmit(py32_dev_, cmd, 2, 200);
         // 初始化时关灯，状态变化时才点亮
-        uint16_t off[12] = {};
-        Py32SetLedFrame(off, 12);
+        SetLedAll(0);
         ESP_LOGI(TAG, "PY32 LED ready (12 LEDs, off)");
     }
 
@@ -1567,13 +1562,29 @@ private:
         return ((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3);
     }
 
-    bool IsLowBattCut() const { return low_batt_cut_.load(); }
+    // 低电量保护状态单一真值：servo_ok_ 时以 servo 标志为准；舵机不可用时回退本地标志（LED 仍要灭灯）
+    bool IsLowBattCut() const {
+        return servo_ok_ ? servo_.IsLowBattCut() : low_batt_cut_.load();
+    }
+
+    // 12 灯统一填同一颜色（RGB565）；py32_dev_ 为空时返回 false
+    bool SetLedAll(uint16_t rgb565) {
+        uint16_t colors[12];
+        for (int i = 0; i < 12; i++) colors[i] = rgb565;
+        return Py32SetLedFrame(colors, 12);
+    }
+
+    // 恢复自动灯（手动灯解除 + 按当前设备状态刷新状态灯）
+    void RestoreAutoLed() {
+        led_manual_ = false;
+        UpdateStatusLed("");
+    }
 
     // 状态灯（Speaking 橙 / Listening 绿 / 其他灭）；手动灯与低电量灭灯优先。
     // 原构造函数内联 lambda 抽出为方法，供低电量解除与 body_lights 到期时主动刷新。
     void UpdateStatusLed(const char* emotion) {
         (void)emotion;  // 状态灯只看设备状态
-        if (!py32_dev_ || led_manual_ || low_batt_cut_.load()) return;
+        if (!py32_dev_ || led_manual_ || IsLowBattCut()) return;
         auto state = Application::GetInstance().GetDeviceState();
         uint16_t color = 0;
         if (state == kDeviceStateSpeaking) {
@@ -1583,23 +1594,14 @@ private:
         }
         ESP_LOGI(TAG, "[led] state=%d manual=%d py32=%d color=0x%04x",
                  (int)state, (int)led_manual_, (int)(py32_dev_ != nullptr), color);
-        bool ok = false;
-        if (color != 0) {
-            uint16_t colors[12];
-            for (int i = 0; i < 12; i++) colors[i] = color;
-            ok = Py32SetLedFrame(colors, 12);
-        } else {
-            uint16_t off[12] = {};
-            ok = Py32SetLedFrame(off, 12);       // 待机：灭
-        }
-        if (!ok) {
+        if (!SetLedAll(color)) {
             ESP_LOGE(TAG, "[led] Py32SetLedFrame FAILED (i2c write error)");
         }
     }
 
     // §8.3 说话灯语：80ms 一帧，亮度随共享语音包络单调变化；静音保持最低可见亮度
     void UpdateLedEnvelopeFrame() {
-        if (!py32_dev_ || led_manual_ || low_batt_cut_.load()) return;
+        if (!py32_dev_ || led_manual_ || IsLowBattCut()) return;
         if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) return;
         float env = stackchan::OutputEnvelope().load(std::memory_order_relaxed);
         if (env < 0.0f) env = 0.0f;
@@ -1607,9 +1609,7 @@ private:
         const float scale = 0.25f + 0.75f * env;
         const uint16_t color = Rgb888To565((uint8_t)(255.0f * scale),
                                            (uint8_t)(120.0f * scale), 0);
-        uint16_t colors[12];
-        for (int i = 0; i < 12; i++) colors[i] = color;
-        Py32SetLedFrame(colors, 12);
+        SetLedAll(color);
     }
 
     // ---- SI12T 3 区触摸（在主 I2C 总线 0x68 上）----
@@ -1809,10 +1809,7 @@ private:
                 // 旧工具接管：释放 body_lights 租约，避免到期逻辑覆盖
                 fx::Arbiter::Get().Release("body_lights", lv_tick_get());
                 body_lights_active_ = false;
-                uint16_t color = Rgb888To565(r, g, b);
-                uint16_t colors[12];
-                for (int i = 0; i < 12; i++) colors[i] = color;
-                Py32SetLedFrame(colors, 12);
+                SetLedAll(Rgb888To565(r, g, b));
                 led_manual_ = true;
                 ESP_LOGI(TAG, "MCP set LED color: r=%d g=%d b=%d", r, g, b);
                 return true;
@@ -1823,8 +1820,7 @@ private:
             [this](const PropertyList&) -> ReturnValue {
                 fx::Arbiter::Get().Release("body_lights", lv_tick_get());
                 body_lights_active_ = false;
-                uint16_t off[12] = {};
-                Py32SetLedFrame(off, 12);
+                SetLedAll(0);
                 led_manual_ = true;
                 ESP_LOGI(TAG, "MCP LED off");
                 return true;
@@ -1835,8 +1831,7 @@ private:
             [this](const PropertyList&) -> ReturnValue {
                 fx::Arbiter::Get().Release("body_lights", lv_tick_get());
                 body_lights_active_ = false;
-                led_manual_ = false;
-                UpdateStatusLed("");
+                RestoreAutoLed();
                 ESP_LOGI(TAG, "MCP LED auto mode");
                 return true;
             });
@@ -2016,9 +2011,9 @@ private:
                 if (!servo_ok_) return std::string("servo not available");
                 std::string name = props["name"].value<std::string>();
                 int act = -1;
-                if (name == "nod") act = 0;
-                else if (name == "shake") act = 1;
-                else if (name == "look_around") act = 2;
+                if (name == "nod") act = (int)HeadAction::kNod;
+                else if (name == "shake") act = (int)HeadAction::kShake;
+                else if (name == "look_around") act = (int)HeadAction::kLookAround;
                 if (act < 0) {
                     return std::string("invalid gesture: ") + name +
                            " (valid: nod, shake, look_around)";
@@ -2047,8 +2042,17 @@ private:
         }
     }
 
+    // §8 新增 MCP 工具（self.servo.telemetry + self.body.look/gesture/lights）
+    // 注册与 ToolCall 处理器集中在本区块，便于对应维护
     void RegisterBodyMcpTools() {
         auto& mcp = McpServer::GetInstance();
+
+        // self.servo.telemetry —— §8.1 只读遥测（堵转保护前置诊断）
+        mcp.AddTool("self.servo.telemetry",
+                    "Read-only servo telemetry: raw pos/load/current/temp for yaw (ID1) and "
+                    "pitch (ID2); -1 means no answer.",
+                    PropertyList(),
+                    ToolHandler(kToolTelemetry));
 
         // self.body.look：角度先按 Muse 口径（-80..80 / -15..55）再夹回硬件窗口 ±45 / 5..60
         mcp.AddTool("self.body.look",
@@ -2285,13 +2289,6 @@ private:
                         return msg;
                     });
 
-        // self.servo.telemetry —— §8.1 只读遥测（堵转保护前置诊断）
-        mcp.AddTool("self.servo.telemetry",
-                    "Read-only servo telemetry: raw pos/load/current/temp for yaw (ID1) and "
-                    "pitch (ID2); -1 means no answer.",
-                    PropertyList(),
-                    ToolHandler(kToolTelemetry));
-
         // self.servo_scan —— 扫描舵机总线: Ping 1~20 号, 报出哪些 ID 有响应
         // 用途: "动作无反应 + 读不回"时一次分辨: 信号线坏 / ID 不是 1,2 / 波特率不对
         mcp.AddTool("self.servo_scan",
@@ -2435,8 +2432,7 @@ private:
                 });
             }
             if (py32_dev_) {
-                uint16_t off[12] = {};
-                Py32SetLedFrame(off, 12);
+                SetLedAll(0);
             }
             // M5Stack Core S3 未进入 light sleep (cpu_max_freq = -1)，I2C 仍可用
             // 因此保留触摸轮询定时器，确保触摸可以唤醒设备
@@ -2464,11 +2460,8 @@ private:
                         servo_.MoveTo(servo_.LastYawDeg(), servo_.LastPitchDeg(), 200);
                     }
                 }
-                if (py32_dev_ && !low_batt_cut_.load()) {
-                    uint16_t neutral = Rgb888To565(60, 35, 10);
-                    uint16_t colors[12];
-                    for (int i = 0; i < 12; i++) colors[i] = neutral;
-                    Py32SetLedFrame(colors, 12);
+                if (py32_dev_ && !IsLowBattCut()) {
+                    SetLedAll(Rgb888To565(60, 35, 10));
                 }
                 exit_sleep_pending_ = false;
             });
@@ -2496,7 +2489,10 @@ private:
                 continue;
             }
             servo_ok_ = true;
-            if (low_batt_cut_.load()) servo_.SetLowBattCut(true);
+            if (low_batt_cut_.load()) {   // 低电量期间舵机未就绪：把本地回退标志同步给 servo
+                servo_.SetLowBattCut(true);
+                low_batt_cut_ = false;
+            }
             auto* avatar_display = static_cast<M5StackAvatarDisplay*>(display_);
             if (avatar_display != nullptr) avatar_display->SetServo(&servo_);
             if (camera_ && camera_->IsOk()) {
@@ -2648,7 +2644,7 @@ private:
     enum MainOp : int {
         kOpLedEnvelope = 0,  // 说话灯语刷新一帧
         kOpLookMove,         // body.look 移动 (a=yaw, b=pitch, c=move_ms)
-        kOpGesture,          // body.gesture (a=0 nod / 1 shake / 2 look_around)
+        kOpGesture,          // body.gesture (a=HeadAction 值: 1=nod 2=shake 4=look_around)
         kOpLedColor,         // body.lights (a=rgb565)
         kOpLookCenter,       // body.look 租约到期回中
         kOpLedAuto,          // body_lights 租约到期恢复自动灯
@@ -2668,25 +2664,23 @@ private:
                     break;
                 case kOpGesture:
                     if (!servo_ok_) break;
-                    if (a == 0) servo_.Nod("body_gesture");
-                    else if (a == 1) servo_.Shake("body_gesture");
-                    else servo_.LookAround("body_gesture");
+                    switch ((HeadAction)a) {
+                        case HeadAction::kNod: servo_.Nod("body_gesture"); break;
+                        case HeadAction::kShake: servo_.Shake("body_gesture"); break;
+                        case HeadAction::kLookAround: servo_.LookAround("body_gesture"); break;
+                        default: break;
+                    }
                     break;
                 case kOpLedColor:
                     led_manual_ = true;
                     if (!py32_dev_) break;
-                    {
-                        uint16_t colors[12];
-                        for (int i = 0; i < 12; i++) colors[i] = (uint16_t)a;
-                        Py32SetLedFrame(colors, 12);
-                    }
+                    SetLedAll((uint16_t)a);
                     break;
                 case kOpLookCenter:
                     if (servo_ok_) servo_.MoveTo(0, 30, 600);
                     break;
                 case kOpLedAuto:
-                    led_manual_ = false;
-                    UpdateStatusLed("");
+                    RestoreAutoLed();
                     break;
                 case kOpStallPoll:
                     stall_poll_pending_ = false;
@@ -2703,21 +2697,21 @@ private:
     }
 
     // §8 轻量维护 tick：由既有 20ms 触摸轮询定时器回调驱动（不新增任务）
+    // 注意：本函数跑在 esp_timer 任务，不得获取 bus_mtx_（主线程 UART 事务会长时间持有）
     // 每 4 tick(80ms): Speaking LED 包络调度
-    // 每 5 tick(100ms): 仲裁器回收、堵转超时/采样、body 租约到期、空闲卸力
+    // 每 5 tick(100ms): 仲裁器回收、body 租约到期、空闲卸力（堵转超时解除在 MoveTo 内判定）
     void BoardMaintenanceTick() {
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         maint_tick_++;
         if ((maint_tick_ & 3u) == 0) {
             if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking &&
-                !led_manual_ && !low_batt_cut_.load() && py32_dev_ &&
+                !led_manual_ && !IsLowBattCut() && py32_dev_ &&
                 !led_env_pending_.exchange(true)) {
                 PostMain(kOpLedEnvelope);
             }
         }
         if ((maint_tick_ % 5u) != 0) return;
         fx::Arbiter::Get().Tick(lv_tick_get());
-        servo_.CheckStallTimeout(now_ms);
         // body_look 租约到期：仅 kPose 空闲时自动回中（被抢占则不回中）
         if (body_look_active_ && !fx::Arbiter::Get().Holds(fx::kPose, "body_look")) {
             body_look_active_ = false;
@@ -3098,17 +3092,14 @@ public:
             int volt_mv = self->pmic_ ? self->pmic_->GetBatteryVoltageMv() : -1;
             const bool low = !charging &&
                 ((level > 0 && level <= 20) || (volt_mv > 0 && volt_mv <= 3500));
-            if (low != self->low_batt_cut_.load()) {
-                self->low_batt_cut_ = low;
+            if (low != self->IsLowBattCut()) {
+                if (!self->servo_ok_) self->low_batt_cut_ = low;  // 舵机未就绪：本地回退标志
                 ESP_LOGW(TAG, "[batt] low_batt cut %s (level=%d volt=%dmV charging=%d)",
                          low ? "ON" : "OFF", level, volt_mv, (int)charging);
                 Application::GetInstance().Schedule([self, low]() {
                     if (self->servo_ok_) self->servo_.SetLowBattCut(low);
                     if (low) {
-                        if (self->py32_dev_) {
-                            uint16_t off[12] = {};
-                            self->Py32SetLedFrame(off, 12);
-                        }
+                        if (self->py32_dev_) self->SetLedAll(0);
                     } else {
                         self->UpdateStatusLed("");
                     }
